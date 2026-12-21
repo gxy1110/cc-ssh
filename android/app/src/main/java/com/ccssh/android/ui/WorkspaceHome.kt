@@ -1,71 +1,126 @@
 package com.ccssh.android.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.runtime.*
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.ccssh.android.core.HostDto
 import com.ccssh.android.core.SessionDto
 import com.ccssh.android.data.AppSettings
-import dev.daji.designkit.core.theme.DkUiMode
 import dev.daji.designkit.ui.*
 
 @Composable
 fun WorkspaceHome(
-    files: Boolean, hosts: List<HostDto>, sessions: List<SessionDto>, settings: AppSettings,
-    opening: String?, onHosts: () -> Unit, onHost: (HostDto) -> Unit, onResume: (String) -> Unit,
+    hosts: List<HostDto>,
+    sessions: List<SessionDto>,
+    settings: AppSettings,
+    opening: String?,
+    hasActiveTerminal: Boolean,
+    listState: LazyListState = rememberLazyListState(),
+    chromeState: DkChromeState?,
+    onHosts: () -> Unit,
+    onHost: (HostDto) -> Unit,
+    onResume: (String) -> Unit,
+    onCloseSession: (String) -> Unit,
+    onReopenTerminal: () -> Unit,
 ) {
     val colors = dkColors()
-    val material = settings.style == DkUiMode.Material
-    val title = if (files) "远程文件" else "SSH 终端"
-    val icon = if (files) CcSshIcons.files else CcSshIcons.terminal
     val live = sessions.filter { it.ownerType == "human" && !it.closed }
-    val ordered = hosts.sortedWith(compareBy<HostDto> { settings.hostKey(it.id) !in settings.favorites }
-        .thenBy { settings.recent.indexOf(settings.hostKey(it.id)).let { pos -> if (pos < 0) Int.MAX_VALUE else pos } })
-    DkScreen(title = title, actions = {
-        DkIconButton(imageVector = CcSshIcons.hosts, contentDescription = "管理主机", onClick = onHosts)
-    }) {
-        DkCard(containerColor = if (material) colors.secondaryContainer else colors.surfaceContainer,
-            cornerRadius = if (material) 30.dp else 16.dp) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                Box(Modifier.size(if (material) 58.dp else 46.dp)
-                    .background(if (material) colors.primary else colors.primary.copy(alpha = .11f),
-                        RoundedCornerShape(if (material) 23.dp else 13.dp)), contentAlignment = Alignment.Center) {
-                    DkIcon(icon, modifier = Modifier.size(27.dp), tint = if (material) colors.onPrimary else colors.primary)
+    val ordered = hosts.sortedWith(
+        compareBy<HostDto> { settings.hostKey(it.id) !in settings.favorites }
+            .thenBy { settings.recent.indexOf(settings.hostKey(it.id)).let { pos -> if (pos < 0) Int.MAX_VALUE else pos } },
+    )
+
+    DkScreen(
+        title = "SSH 终端",
+        subtitle = if (live.isNotEmpty()) "${live.size} 个运行中会话 · 进入终端自动全屏" else "选择服务器启动全屏终端会话",
+        listState = listState,
+        chromeState = chromeState,
+        actions = {
+            DkIconButton(
+                imageVector = CcSshIcons.hosts,
+                contentDescription = "管理主机",
+                onClick = onHosts,
+                tint = colors.onBackground,
+            )
+        },
+    ) {
+        if (hasActiveTerminal && live.isNotEmpty()) {
+            DkCard(containerColor = colors.primaryContainer, press = DkCardPress.Sink, onClick = onReopenTerminal) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    DkIcon(CcSshIcons.terminal, modifier = Modifier.size(28.dp), tint = colors.onPrimaryContainer)
+                    Column(Modifier.weight(1f)) {
+                        DkText("返回当前终端工作区", style = DkTextStyle.Subtitle, color = colors.onPrimaryContainer)
+                        DkText(
+                            "${live.size} 个后台会话持续保持连接",
+                            style = DkTextStyle.Caption,
+                            color = colors.onPrimaryContainer.copy(alpha = 0.8f),
+                        )
+                    }
+                    DkButton(text = "进入", onClick = onReopenTerminal)
                 }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val text = if (material) colors.onSecondaryContainer else colors.onSurface
-                    DkText(if (files) "浏览服务器文件" else "新建 SSH 会话", style = DkTextStyle.Title, color = text)
-                    DkText(when {
-                        hosts.isEmpty() -> "先添加一台 SSH 主机。"
-                        files -> "选择主机即可使用 SFTP，无需打开终端。"
-                        else -> "选择主机连接，或继续已有会话。"
-                    }, style = DkTextStyle.Caption, color = text.copy(alpha = .8f))
-                }
-            }
-            if (hosts.isEmpty()) {
-                Spacer(Modifier.height(16.dp))
-                DkButton(text = "前往主机列表", modifier = Modifier.fillMaxWidth(), onClick = onHosts)
             }
         }
-        if (!files && live.isNotEmpty()) DkSection(title = "继续会话") {
-            live.forEachIndexed { i, session ->
-                DkGroupItem(index = i, count = live.size) {
-                    DkRow(title = session.hostAlias, summary = "会话 " + session.id.takeLast(6),
-                        leadingIcon = icon, trailing = { DkStatusTag("在线", color = colors.positive) },
-                        onClick = { onResume(session.id) })
+
+        if (live.isNotEmpty()) {
+            DkSection(title = "活跃会话 (${live.size})") {
+                Column {
+                    live.forEachIndexed { i, session ->
+                        DkGroupItem(index = i, count = live.size) {
+                            DkRow(
+                                title = session.hostAlias,
+                                summary = "SSH · ${session.id.takeLast(6)}",
+                                leadingIcon = CcSshIcons.terminal,
+                                trailing = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        DkStatusTag("在线", color = colors.positive)
+                                        DkIconButton(
+                                            imageVector = CcSshIcons.close,
+                                            contentDescription = "关闭会话",
+                                            tint = colors.onSurfaceVariant,
+                                            onClick = { onCloseSession(session.id) },
+                                        )
+                                    }
+                                },
+                                showArrow = false,
+                                onClick = { onResume(session.id) },
+                            )
+                        }
+                    }
                 }
             }
         }
-        if (ordered.isNotEmpty()) DkSection(title = if (files) "选择文件服务器" else "快速连接") {
-            ordered.forEachIndexed { i, host ->
-                DkGroupItem(index = i, count = ordered.size) {
-                    DkRow(title = if (opening == host.id) "连接中…" else host.alias,
-                        summary = host.username + "@" + host.address + ":" + host.port,
-                        leadingIcon = icon, onClick = { if (opening == null) onHost(host) })
+
+        if (ordered.isEmpty()) {
+            Spacer(Modifier.height(DkSpacing.md))
+            DkCard {
+                DkEmptyState(
+                    title = "暂无 SSH 主机",
+                    description = "请先在主机页添加一台服务器，之后可在此快速建立多标签终端。",
+                    icon = CcSshIcons.terminal,
+                )
+                DkButton(text = "前往主机页", modifier = Modifier.fillMaxWidth(), onClick = onHosts)
+            }
+        } else {
+            DkSection(title = "快速新建连接") {
+                Column {
+                    ordered.forEachIndexed { i, host ->
+                        DkGroupItem(index = i, count = ordered.size) {
+                            DkRow(
+                                title = if (opening == host.id) "正在连接 ${host.alias}…" else host.alias,
+                                summary = "${host.username}@${host.address}:${host.port}",
+                                leadingIcon = CcSshIcons.terminal,
+                                onClick = { if (opening == null) onHost(host) },
+                            )
+                        }
+                    }
                 }
             }
         }

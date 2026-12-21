@@ -9,6 +9,7 @@ import type {
   SessionInfo,
   Snippet,
   TestResult,
+  UserInfo,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -40,16 +41,36 @@ export function wsUrl(path: string): string {
 }
 
 export const api = {
-  // Auth
+  // Auth & Users
   authStatus: () => request<AuthStatus>('/api/auth/status'),
-  setup: (password: string) => request<{ ok: boolean }>('/api/auth/setup', { method: 'POST', body: JSON.stringify({ password }) }),
-  login: (password: string) => request<{ ok: boolean }>('/api/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
+  setup: (password: string, username = 'admin') =>
+    request<{ ok: boolean; user?: UserInfo }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  login: (password: string, username = 'admin') =>
+    request<{ ok: boolean; user?: UserInfo }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
   logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   lock: () => request<{ ok: boolean }>('/api/auth/lock', { method: 'POST' }),
   changePassword: (old_password: string, new_password: string) =>
     request<{ ok: boolean }>('/api/auth/change-password', { method: 'POST', body: JSON.stringify({ old_password, new_password }) }),
   setAutoUnlock: (enable: boolean) =>
     request<{ ok: boolean; auto_unlock_enabled: boolean }>('/api/auth/auto-unlock', { method: 'POST', body: JSON.stringify({ enable }) }),
+  listUsers: () => request<{ users: UserInfo[] }>('/api/users'),
+  createUser: (username: string, password: string, role: 'admin' | 'user' = 'user') =>
+    request<{ user: UserInfo }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, role }),
+    }),
+  deleteUser: (id: string) => request<{ ok: boolean }>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  resetUserPassword: (id: string, password: string) =>
+    request<{ ok: boolean }>(`/api/users/${encodeURIComponent(id)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
 
   // Hosts
   listHosts: () => request<{ hosts: HostPublic[] }>('/api/hosts'),

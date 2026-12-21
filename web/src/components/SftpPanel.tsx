@@ -117,9 +117,11 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [actionsFor, setActionsFor] = useState<string | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
   const touchTimer = useRef(0);
   const held = useRef(false);
   const compact = window.innerWidth < 1024 || new URLSearchParams(location.search).get('embedded') === 'android';
+  const showCheckboxes = !compact || selectMode || selectedPaths.size > 0;
   const currentHost = useRef(hostId);
   currentHost.current = hostId;
   const reqSeqRef = useRef(0);
@@ -143,6 +145,7 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
       setPathInput(res.path);
       setEntries(res.entries);
       setSelectedPaths(new Set());
+      setSelectMode(false);
       setLastClickedIdx(null);
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
@@ -454,6 +457,24 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
         >
           <FolderPlus className="w-3.5 h-3.5" />
         </button>
+        {compact && (
+          <button
+            onClick={() => {
+              if (showCheckboxes) {
+                setSelectMode(false);
+                setSelectedPaths(new Set());
+              } else {
+                setSelectMode(true);
+              }
+            }}
+            title={showCheckboxes ? '退出多选' : '多选'}
+            className={`p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer ${
+              showCheckboxes ? 'text-sky-600 dark:text-sky-400' : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <CheckSquare className="w-3.5 h-3.5" />
+          </button>
+        )}
         <button
           onClick={() => fileInputRef.current?.click()}
           disabled={uploading}
@@ -509,7 +530,10 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
               <Trash2 className="w-3 h-3" /> 批量删除
             </button>
             <button
-              onClick={() => setSelectedPaths(new Set())}
+              onClick={() => {
+                setSelectedPaths(new Set());
+                setSelectMode(false);
+              }}
               title="取消选择"
               className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
             >
@@ -525,21 +549,23 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
 
       {/* File Table */}
       <div className="flex-1 min-h-0 overflow-y-auto select-none">
-        <table className="sftp-entries w-full text-left border-collapse">
+        <table className={`sftp-entries w-full text-left border-collapse ${showCheckboxes ? 'sftp-selecting' : ''}`}>
           <thead className="sticky top-0 bg-slate-100/95 dark:bg-slate-900/95 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800 z-10">
             <tr>
-              <th className="py-1.5 pl-3 pr-1 w-8">
-                <input
-                  type="checkbox"
-                  checked={allSelected}
-                  ref={(el) => {
-                    if (el) el.indeterminate = selectedPaths.size > 0 && !allSelected;
-                  }}
-                  onChange={toggleAll}
-                  className="accent-sky-500 cursor-pointer align-middle"
-                  title="全选 / 取消全选"
-                />
-              </th>
+              {showCheckboxes && (
+                <th className="py-1.5 pl-3 pr-1 w-8">
+                  <input
+                    type="checkbox"
+                    checked={allSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = selectedPaths.size > 0 && !allSelected;
+                    }}
+                    onChange={toggleAll}
+                    className="accent-sky-500 cursor-pointer align-middle"
+                    title="全选 / 取消全选"
+                  />
+                </th>
+              )}
               <th className="py-1.5 px-2 font-medium">名称</th>
               <th className="py-1.5 px-2 font-medium w-24">大小</th>
               <th className="py-1.5 px-2 font-medium w-16">权限</th>
@@ -567,16 +593,20 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
                       return;
                     touchTimer.current = window.setTimeout(() => {
                       held.current = true;
+                      setSelectMode(true);
                       toggleOne(e.path, idx);
-                    }, 500);
+                    }, 450);
                   }}
                   onPointerCancel={() => clearTimeout(touchTimer.current)}
                   onPointerUp={() => clearTimeout(touchTimer.current)}
                   onPointerLeave={() => clearTimeout(touchTimer.current)}
                   onClick={(ev) => {
-                    if (held.current) return;
+                    if (held.current) {
+                      held.current = false;
+                      return;
+                    }
                     if (!compact) handleRowClick(ev, e, idx);
-                    else if (selectedPaths.size) toggleOne(e.path, idx);
+                    else if (selectMode || selectedPaths.size > 0) toggleOne(e.path, idx);
                     else openEntry(e);
                   }}
                   onDoubleClick={() => {
@@ -586,20 +616,22 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
                     selected ? 'bg-sky-500/15 hover:bg-sky-500/20' : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/40'
                   }`}
                 >
-                  <td
-                    className="py-1.5 pl-3 pr-1"
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      toggleOne(e.path, idx);
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selected}
-                      onChange={() => {}}
-                      className="accent-sky-500 cursor-pointer align-middle"
-                    />
-                  </td>
+                  {showCheckboxes && (
+                    <td
+                      className="py-1.5 pl-3 pr-1"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        toggleOne(e.path, idx);
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={selected}
+                        onChange={() => {}}
+                        className="accent-sky-500 cursor-pointer align-middle"
+                      />
+                    </td>
+                  )}
                   <td className="py-1.5 px-2">
                     <div className="flex items-center gap-2 min-w-0">
                       {e.is_dir ? (

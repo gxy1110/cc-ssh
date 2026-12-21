@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -26,7 +27,12 @@ import (
 
 const sessionCookieName = "cc_ssh_session"
 
+type userCtxKey struct{}
+
 type uiSession struct {
+	userID    string
+	username  string
+	role      string
 	expiresAt time.Time
 	lastSeen  time.Time
 }
@@ -90,9 +96,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
 	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
-	mux.HandleFunc("POST /api/auth/lock", s.requireAuth(s.handleAuthLock))
+	mux.HandleFunc("POST /api/auth/lock", s.requireAdmin(s.handleAuthLock))
 	mux.HandleFunc("POST /api/auth/change-password", s.requireAuth(s.handleChangePassword))
-	mux.HandleFunc("POST /api/auth/auto-unlock", s.requireAuth(s.handleAutoUnlock))
+	mux.HandleFunc("POST /api/auth/auto-unlock", s.requireAdmin(s.handleAutoUnlock))
+
+	// User Management (Admin only).
+	mux.HandleFunc("GET /api/users", s.requireAdmin(s.handleListUsers))
+	mux.HandleFunc("POST /api/users", s.requireAdmin(s.handleCreateUser))
+	mux.HandleFunc("DELETE /api/users/{id}", s.requireAdmin(s.handleDeleteUser))
+	mux.HandleFunc("POST /api/users/{id}/reset-password", s.requireAdmin(s.handleResetUserPassword))
 
 	// Hosts.
 	mux.HandleFunc("GET /api/hosts", s.requireAuth(s.handleListHosts))
@@ -152,19 +164,43 @@ func (s *Server) Handler() http.Handler {
 
 // --- Session Auth ---
 
-func (s *Server) createSession(w http.ResponseWriter) {
-	http.SetCookie(w, s.NewSessionCookie())
+func (s *Server) createSessionForUser(w http.ResponseWriter, u *vault.UserInfo) {
+	if u == nil {
+		u = &vault.UserInfo{ID: vault.DefaultAdminUserID, Username: "admin", Role: vault.RoleAdmin}
+	}
+	http.SetCookie(w, s.NewSessionCookieForUser(u.ID, u.Username, u.Role))
 }
 
-// NewSessionCookie is called only after login or an in-process device unlock.
-// Never expose an HTTP route that exchanges an unlocked vault for a login.
+// NewSessionCookie creates a startup cookie bound to the primary admin account
+// (used only after in-process device unlock).
 func (s *Server) NewSessionCookie() *http.Cookie {
+	u, err := s.vault.PrimaryAdmin()
+	if err != nil || u == nil {
+		u = &vault.UserInfo{ID: vault.DefaultAdminUserID, Username: "admin", Role: vault.RoleAdmin}
+	}
+	return s.NewSessionCookieForUser(u.ID, u.Username, u.Role)
+}
+
+// NewSessionCookieForUser creates an HttpOnly session cookie scoped to a specific user.
+func (s *Server) NewSessionCookieForUser(userID, username, role string) *http.Cookie {
 	b := make([]byte, 32)
 	_, _ = rand.Read(b)
 	token := hex.EncodeToString(b)
 	now := time.Now()
+	if userID == "" {
+		userID = vault.DefaultAdminUserID
+	}
+	if username == "" {
+		username = "admin"
+	}
+	if role == "" {
+		role = vault.RoleUser
+	}
 	s.mu.Lock()
 	s.sessions[token] = &uiSession{
+		userID:    userID,
+		username:  username,
+		role:      role,
 		expiresAt: now.Add(24 * time.Hour),
 		lastSeen:  now,
 	}
@@ -180,31 +216,32 @@ func (s *Server) NewSessionCookie() *http.Cookie {
 	}
 }
 
-func (s *Server) isAuthenticated(r *http.Request) bool {
+func (s *Server) authenticateRequest(r *http.Request) *uiSession {
 	if !s.vault.Status().Unlocked {
-		return false
+		return nil
 	}
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || c.Value == "" {
-		return false
+		return nil
 	}
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess, ok := s.sessions[c.Value]
 	if !ok {
-		return false
+		return nil
 	}
 	if now.After(sess.expiresAt) {
 		delete(s.sessions, c.Value)
-		return false
+		return nil
 	}
 	if s.idleLockMins > 0 && now.Sub(sess.lastSeen) > time.Duration(s.idleLockMins)*time.Minute {
 		delete(s.sessions, c.Value)
-		return false
+		return nil
 	}
 	sess.lastSeen = now
-	return true
+	cp := *sess
+	return &cp
 }
 
 func (s *Server) clearAllSessions() {
@@ -213,45 +250,87 @@ func (s *Server) clearAllSessions() {
 	s.mu.Unlock()
 }
 
+func (s *Server) clearUserSessions(userID string) {
+	s.mu.Lock()
+	for k, sess := range s.sessions {
+		if sess.userID == userID {
+			delete(s.sessions, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func currentUser(r *http.Request) *uiSession {
+	if u, ok := r.Context().Value(userCtxKey{}).(*uiSession); ok && u != nil {
+		return u
+	}
+	return &uiSession{userID: vault.DefaultAdminUserID, username: "admin", role: vault.RoleAdmin}
+}
+
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.isAuthenticated(r) {
+		sess := s.authenticateRequest(r)
+		if sess == nil {
 			writeErr(w, http.StatusUnauthorized, "authentication required or vault locked")
 			return
 		}
-		next(w, r)
+		ctx := context.WithValue(r.Context(), userCtxKey{}, sess)
+		next(w, r.WithContext(ctx))
 	}
+}
+
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if currentUser(r).role != vault.RoleAdmin {
+			writeErr(w, http.StatusForbidden, "admin privileges required")
+			return
+		}
+		next(w, r)
+	})
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.vault.Status()
-	writeJSON(w, http.StatusOK, map[string]any{
+	sess := s.authenticateRequest(r)
+	resp := map[string]any{
 		"initialized":         st.Initialized,
 		"unlocked":            st.Unlocked,
 		"auto_unlock_enabled": st.AutoUnlockEnabled,
-		"authenticated":       s.isAuthenticated(r),
+		"multi_user":          st.MultiUser,
+		"authenticated":       sess != nil,
 		"version":             s.version,
-	})
+	}
+	if sess != nil {
+		resp["user"] = map[string]any{
+			"id":       sess.userID,
+			"username": sess.username,
+			"role":     sess.role,
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if err := s.vault.Setup(body.Password); err != nil {
+	u, err := s.vault.SetupWithUser(body.Username, body.Password)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.createSession(w)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.createSessionForUser(w, u)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": u})
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
@@ -263,17 +342,13 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "vault is not initialized yet")
 		return
 	}
-	if !st.Unlocked {
-		if err := s.vault.Unlock(body.Password); err != nil {
-			writeErr(w, http.StatusUnauthorized, "invalid master password")
-			return
-		}
-	} else if !s.vault.VerifyPassword(body.Password) {
-		writeErr(w, http.StatusUnauthorized, "invalid master password")
+	u, err := s.vault.AuthenticateUser(body.Username, body.Password)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
-	s.createSession(w)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.createSessionForUser(w, u)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user": u})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -315,7 +390,8 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if err := s.vault.ChangeMasterPassword(body.OldPassword, body.NewPassword); err != nil {
+	u := currentUser(r)
+	if err := s.vault.ChangeUserPassword(u.userID, body.OldPassword, body.NewPassword); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -340,10 +416,79 @@ func (s *Server) handleAutoUnlock(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// --- User Management (Admin) ---
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.vault.ListUsers()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": users})
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req vault.CreateUserRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid user payload")
+		return
+	}
+	u, err := s.vault.CreateUser(req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("id")
+	if targetID == currentUser(r).userID {
+		writeErr(w, http.StatusBadRequest, "cannot delete currently logged-in account")
+		return
+	}
+	hostIDs, err := s.vault.DeleteUser(targetID)
+	if err != nil {
+		if errors.Is(err, vault.ErrUserNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	for _, hid := range hostIDs {
+		s.ssh.CloseHost(hid)
+	}
+	s.ssh.Sessions.CloseUserSessions(targetID)
+	s.clearUserSessions(targetID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleResetUserPassword(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("id")
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if err := s.vault.ResetUserPassword(targetID, body.Password); err != nil {
+		if errors.Is(err, vault.ErrUserNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.clearUserSessions(targetID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 // --- Hosts ---
 
 func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
-	hosts, err := s.vault.ListHosts()
+	hosts, err := s.vault.ListHostsForUser(currentUser(r).userID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -352,10 +497,11 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveHost(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
 	var in vault.SaveHostInput
 	if id := r.PathValue("id"); id != "" {
 		// PUT clients with a reduced editor must not clear omitted settings.
-		old, err := s.vault.GetHostByID(id)
+		old, err := s.vault.GetHostByIDForUser(u.userID, id)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, "host not found")
 			return
@@ -373,7 +519,7 @@ func (s *Server) handleSaveHost(w http.ResponseWriter, r *http.Request) {
 	if pathID := r.PathValue("id"); pathID != "" {
 		in.ID = pathID
 	}
-	host, err := s.vault.SaveHost(in)
+	host, err := s.vault.SaveHostForUser(u.userID, in)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -382,9 +528,9 @@ func (s *Server) handleSaveHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
 	id := r.PathValue("id")
-	s.ssh.CloseHost(id)
-	if err := s.vault.DeleteHost(id); err != nil {
+	if err := s.vault.DeleteHostForUser(u.userID, id); err != nil {
 		if errors.Is(err, vault.ErrHostNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
@@ -392,11 +538,17 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.ssh.CloseHost(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleTestHost(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
 	id := r.PathValue("id")
+	if _, err := s.vault.GetHostByIDForUser(u.userID, id); err != nil {
+		writeErr(w, http.StatusNotFound, "host not found")
+		return
+	}
 	res := s.ssh.TestConnection(r.Context(), id)
 	writeJSON(w, http.StatusOK, res)
 }
@@ -404,10 +556,11 @@ func (s *Server) handleTestHost(w http.ResponseWriter, r *http.Request) {
 // --- PTY Sessions & WebSocket Terminal ---
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.ssh.Sessions.List()})
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": s.ssh.Sessions.ListForUser(currentUser(r).userID)})
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
 	var body struct {
 		HostID string `json:"host_id"`
 		Cols   int    `json:"cols"`
@@ -417,19 +570,21 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "host_id is required")
 		return
 	}
-	h, err := s.vault.GetHostByID(body.HostID)
+	h, err := s.vault.GetHostByIDForUser(u.userID, body.HostID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "host not found")
 		return
 	}
-	sess, err := s.ssh.Sessions.OpenPTY(r.Context(), h.ID, h.Alias, "human", "WebUI", body.Cols, body.Rows)
+	sess, err := s.ssh.Sessions.OpenPTYForUser(r.Context(), u.userID, h.ID, h.Alias, "human", u.username, body.Cols, body.Rows)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	_ = s.vault.AddAudit(vault.AuditEntry{
+		UserID:    u.userID,
 		ActorType: "human",
-		ActorName: "WebUI",
+		ActorID:   u.userID,
+		ActorName: u.username,
 		HostAlias: h.Alias,
 		Action:    "pty_open",
 		Detail:    "session=" + sess.ID,
@@ -439,16 +594,19 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTakeOverSession(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
 	id := r.PathValue("id")
-	sess, ok := s.ssh.Sessions.Get(id)
+	sess, ok := s.ssh.Sessions.GetForUser(u.userID, id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	}
-	sess.TakeOver("WebUI")
+	sess.TakeOver(u.username)
 	_ = s.vault.AddAudit(vault.AuditEntry{
+		UserID:    u.userID,
 		ActorType: "human",
-		ActorName: "WebUI",
+		ActorID:   u.userID,
+		ActorName: u.username,
 		HostAlias: sess.HostAlias,
 		Action:    "pty_takeover",
 		Detail:    "session=" + sess.ID,
@@ -458,8 +616,9 @@ func (s *Server) handleTakeOverSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReleaseSession(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
 	id := r.PathValue("id")
-	sess, ok := s.ssh.Sessions.Get(id)
+	sess, ok := s.ssh.Sessions.GetForUser(u.userID, id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
@@ -469,8 +628,9 @@ func (s *Server) handleReleaseSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
 	id := r.PathValue("id")
-	if err := s.ssh.Sessions.CloseSession(id); err != nil {
+	if err := s.ssh.Sessions.CloseSessionForUser(u.userID, id); err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
@@ -478,8 +638,9 @@ func (s *Server) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
 	id := r.PathValue("id")
-	sess, ok := s.ssh.Sessions.Get(id)
+	sess, ok := s.ssh.Sessions.GetForUser(u.userID, id)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
@@ -557,7 +718,7 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		case "resize":
 			_ = sess.Resize(cmd.Cols, cmd.Rows)
 		case "takeover":
-			sess.TakeOver("WebUI")
+			sess.TakeOver(u.username)
 			_ = sendText(map[string]any{"type": "meta", "session": sess.Info()})
 		case "release":
 			sess.ReleaseTakeOver()
@@ -573,8 +734,19 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 
 // --- SFTP ---
 
+func (s *Server) requireUserHostForSFTP(w http.ResponseWriter, r *http.Request, hostID string) bool {
+	if _, err := s.vault.GetHostByIDForUser(currentUser(r).userID, hostID); err != nil {
+		writeErr(w, http.StatusBadGateway, "host not found")
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleSFTPList(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	dirPath := r.URL.Query().Get("path")
 	resolved, entries, err := s.sftp.List(r.Context(), hostID, dirPath)
 	if err != nil {
@@ -586,6 +758,9 @@ func (s *Server) handleSFTPList(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPRead(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	filePath := r.URL.Query().Get("path")
 	if filePath == "" {
 		writeErr(w, http.StatusBadRequest, "path is required")
@@ -606,6 +781,9 @@ func (s *Server) handleSFTPRead(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPWrite(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	var body struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
@@ -624,6 +802,9 @@ func (s *Server) handleSFTPWrite(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPMkdir(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	var body struct {
 		Path string `json:"path"`
 	}
@@ -640,6 +821,9 @@ func (s *Server) handleSFTPMkdir(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPRename(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	var body struct {
 		OldPath string `json:"old_path"`
 		NewPath string `json:"new_path"`
@@ -657,6 +841,9 @@ func (s *Server) handleSFTPRename(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPChmod(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	var body struct {
 		Path string `json:"path"`
 		Mode string `json:"mode"` // octal e.g. "0644" or "755"
@@ -679,6 +866,9 @@ func (s *Server) handleSFTPChmod(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPRemove(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	target := r.URL.Query().Get("path")
 	if target == "" {
 		writeErr(w, http.StatusBadRequest, "path is required")
@@ -712,6 +902,9 @@ func (d *downloadWriter) fail(err error) {
 
 func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	target := r.URL.Query().Get("path")
 	if target == "" {
 		writeErr(w, http.StatusBadRequest, "path is required")
@@ -728,6 +921,9 @@ func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPPreview(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	target := r.URL.Query().Get("path")
 	if target == "" {
 		writeErr(w, http.StatusBadRequest, "path is required")
@@ -751,6 +947,9 @@ func (s *Server) handleSFTPPreview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPBatchRemove(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	var body struct {
 		Paths []string `json:"paths"`
 	}
@@ -768,6 +967,9 @@ func (s *Server) handleSFTPBatchRemove(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPBatchChmod(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	var body struct {
 		Paths []string `json:"paths"`
 		Mode  string   `json:"mode"`
@@ -791,6 +993,9 @@ func (s *Server) handleSFTPBatchChmod(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPDownloadZip(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	var body struct {
 		Paths []string `json:"paths"`
 	}
@@ -809,6 +1014,9 @@ func (s *Server) handleSFTPDownloadZip(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSFTPUpload(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
+	if !s.requireUserHostForSFTP(w, r, hostID) {
+		return
+	}
 	dirPath := r.URL.Query().Get("path")
 	if dirPath == "" {
 		dirPath = "."
@@ -849,7 +1057,7 @@ func (s *Server) handleSFTPUpload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMonitorSnapshot(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
-	h, err := s.vault.GetHostByID(hostID)
+	h, err := s.vault.GetHostByIDForUser(currentUser(r).userID, hostID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "host not found")
 		return
@@ -864,7 +1072,7 @@ func (s *Server) handleMonitorSnapshot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMonitorWS(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
-	h, err := s.vault.GetHostByID(hostID)
+	h, err := s.vault.GetHostByIDForUser(currentUser(r).userID, hostID)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "host not found")
 		return
@@ -915,7 +1123,7 @@ func (s *Server) handleMonitorWS(w http.ResponseWriter, r *http.Request) {
 // --- Snippets ---
 
 func (s *Server) handleListSnippets(w http.ResponseWriter, r *http.Request) {
-	items, err := s.vault.ListSnippets()
+	items, err := s.vault.ListSnippetsForUser(currentUser(r).userID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -932,7 +1140,7 @@ func (s *Server) handleSaveSnippet(w http.ResponseWriter, r *http.Request) {
 	if id := r.PathValue("id"); id != "" {
 		in.ID = id
 	}
-	saved, err := s.vault.SaveSnippet(in)
+	saved, err := s.vault.SaveSnippetForUser(currentUser(r).userID, in)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -941,7 +1149,7 @@ func (s *Server) handleSaveSnippet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSnippet(w http.ResponseWriter, r *http.Request) {
-	if err := s.vault.DeleteSnippet(r.PathValue("id")); err != nil {
+	if err := s.vault.DeleteSnippetForUser(currentUser(r).userID, r.PathValue("id")); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -951,7 +1159,7 @@ func (s *Server) handleDeleteSnippet(w http.ResponseWriter, r *http.Request) {
 // --- MCP Tokens, Audit & Encrypted Backup ---
 
 func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request) {
-	tokens, err := s.vault.ListMCPTokens()
+	tokens, err := s.vault.ListMCPTokensForUser(currentUser(r).userID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -965,7 +1173,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid token request")
 		return
 	}
-	tok, raw, err := s.vault.CreateMCPToken(req)
+	tok, raw, err := s.vault.CreateMCPTokenForUser(currentUser(r).userID, req)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -977,7 +1185,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
-	if err := s.vault.RevokeMCPToken(r.PathValue("id")); err != nil {
+	if err := s.vault.RevokeMCPTokenForUser(currentUser(r).userID, r.PathValue("id")); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -985,7 +1193,7 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
-	if err := s.vault.DeleteMCPToken(r.PathValue("id")); err != nil {
+	if err := s.vault.DeleteMCPTokenForUser(currentUser(r).userID, r.PathValue("id")); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1001,7 +1209,7 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	hostAlias := r.URL.Query().Get("host_alias")
 	actorType := r.URL.Query().Get("actor_type")
-	items, total, err := s.vault.ListAudit(limit, offset, hostAlias, actorType)
+	items, total, err := s.vault.ListAuditForUser(currentUser(r).userID, limit, offset, hostAlias, actorType)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1017,7 +1225,7 @@ func (s *Server) handleBackupExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "password is required")
 		return
 	}
-	data, err := s.vault.ExportBackup(body.Password)
+	data, err := s.vault.ExportBackupForUser(currentUser(r).userID, body.Password)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1039,7 +1247,7 @@ func (s *Server) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "password and bundle are required")
 		return
 	}
-	res, err := s.vault.ImportBackup(body.Bundle, body.Password, body.Mode)
+	res, err := s.vault.ImportBackupForUser(currentUser(r).userID, body.Bundle, body.Password, body.Mode)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

@@ -128,13 +128,13 @@
   font-size: 12px;
 }
 .mobile-ssh .session-tabs {
-  height: 44px;
+  height: 40px;
 }
-.mobile-ssh .session-tabs > div {
-  min-height: 40px;
+.mobile-ssh .session-tabs > .session-tab {
+  min-height: 30px;
 }
-.mobile-ssh .session-tabs button {
-  padding: 8px;
+.mobile-ssh .session-tabs .tab-close {
+  padding: 4px;
 }
 .mobile-ssh .sftp-toolbar {
   flex-wrap: wrap;
@@ -156,27 +156,27 @@
   min-height: 40px;
   min-width: 38px;
 }
-.mobile-ssh .sftp-entries thead th:not(:first-child):not(:nth-child(2)) {
+.mobile-ssh .sftp-entries thead th:nth-last-child(-n+4) {
   display: none;
 }
 .mobile-ssh .sftp-entries tr {
   display: grid;
   align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto 44px;
+  min-height: 52px;
 }
-.mobile-ssh .sftp-entries td:nth-child(4),
-.mobile-ssh .sftp-entries td:nth-child(5) {
+.mobile-ssh .sftp-entries.sftp-selecting tr {
+  grid-template-columns: 38px minmax(0, 1fr) auto 44px;
+}
+.mobile-ssh .sftp-entries td:nth-last-child(2),
+.mobile-ssh .sftp-entries td:nth-last-child(3) {
   display: none;
 }
-.mobile-ssh .sftp-entries td:nth-child(2) {
+.mobile-ssh .sftp-entries td {
   font-size: 14px;
-  padding-block: 12px;
 }
 .file-action-toggle {
   display: none;
-}
-.mobile-ssh .sftp-entries tr {
-  grid-template-columns: 38px minmax(0, 1fr) auto 44px;
-  min-height: 52px;
 }
 .mobile-ssh .sftp-entries .file-action-cell {
   display: contents;
@@ -226,14 +226,9 @@
 .mobile-ssh .xterm {
   padding: 4px;
 }
-.mobile-ssh .terminal-keys button {
-  min-width: 44px;
-  min-height: 38px;
-  font-size: 13px;
-}
 @media (max-height: 500px) {
   .mobile-ssh .session-tabs {
-    height: 36px;
+    height: 34px;
   }
   .phone-top {
     padding-block: 0;
@@ -262,7 +257,8 @@
   width: 8px;
   border-radius: 50%;
 }
-.phone-top button[title='终端搜索'],
+.phone-top button[title='选择并复制终端文本'],
+.phone-top button[title='退出文本选择'],
 .phone-top button[title='触控快捷按键栏'] {
   background: none;
 }
@@ -271,23 +267,63 @@
   height: 18px;
 }
 .mobile-ssh .terminal-keys {
-  flex-wrap: wrap;
-  max-height: 35%;
-  overflow-y: auto;
-  gap: 4px;
-  padding: 5px 6px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  gap: 5px;
+  padding: 5px 8px;
+}
+.mobile-ssh .terminal-keys::-webkit-scrollbar {
+  display: none;
 }
 .mobile-ssh .terminal-keys button {
-  flex: 1 0 auto;
-  min-width: 40px;
-  padding: 0 6px;
+  flex: 0 0 auto;
+  min-width: 34px;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
   border-radius: 8px;
-}
-.mobile-ssh .terminal-keys button[aria-expanded] {
-  max-width: 72px;
 }
 .mobile-ssh .host-row .font-mono {
   overflow-wrap: anywhere;
+}
+
+.terminal-select-overlay {
+  background: var(--dk-surface, #ffffff);
+  color: var(--dk-on-surface, #0f172a);
+}
+.dark .terminal-select-overlay {
+  background: var(--dk-bg, #090d16);
+  color: var(--dk-on-surface, #e2e8f0);
+}
+.terminal-select-bar {
+  background: var(--dk-surface-container, #f1f5f9);
+  border-color: var(--dk-outline, #cbd5e1);
+  color: var(--dk-on-surface, #0f172a);
+}
+.dark .terminal-select-bar {
+  background: var(--dk-surface-container, #111827);
+  border-color: var(--dk-outline, #334155);
+  color: var(--dk-on-surface, #e2e8f0);
+}
+.terminal-select-primary {
+  background: var(--dk-primary, #0284c7);
+  color: var(--dk-on-primary, #ffffff);
+}
+.terminal-select-secondary {
+  background: var(--dk-secondary-container, #e2e8f0);
+  color: var(--dk-on-secondary-container, #0f172a);
+}
+.terminal-select-body {
+  -webkit-user-select: text;
+  user-select: text;
+  touch-action: pan-y;
+}
+.terminal-select-body::selection {
+  background: var(--dk-primary-container, #bae6fd);
+  color: var(--dk-on-primary-container, #0f172a);
 }
 
 /* Android WebView can resolve the entire 100% ancestor chain to zero during
@@ -299,46 +335,72 @@ html[data-android] #root {
 }
 html[data-android] .mobile-ssh {
   padding: 0;
+  --panel: var(--dk-surface-container, #f8fafc);
+  --edge: color-mix(in srgb, var(--dk-outline, #94a3b8) 28%, transparent);
+  --active: var(--dk-primary, #0284c7);
+  background: var(--dk-bg, #f8fafc);
+  color: var(--dk-on-surface, #0f172a);
 }
 html[data-android] .phone-top {
-  min-height: 56px;
+  min-height: 52px;
+  background: var(--dk-bg, var(--panel));
+  border-bottom: 1px solid var(--edge);
+  color: var(--dk-on-surface, inherit);
 }
 html[data-android] .phone-top .text-xs {
   font-size: 12px;
   line-height: 16px;
+  color: var(--dk-on-surface-variant, #64748b);
 }
-html[data-android='material'] .mobile-ssh {
-  --panel: #ddf5ec;
-  --edge: #b4d6cc;
-  --active: #006b57;
+html[data-android] .phone-top button:not(.status-indicator) {
+  color: var(--dk-on-surface, inherit);
 }
-html.dark[data-android='material'] .mobile-ssh {
-  --panel: #123d35;
-  --edge: #26564a;
-  --active: #8ae3c8;
+html[data-android] .phone-top button[aria-pressed='true'] {
+  color: var(--dk-primary, var(--active));
 }
-html[data-android='material'] .phone-top {
-  border: 0;
-  border-radius: 0 0 22px 22px;
-  margin-bottom: 4px;
-  color: var(--active);
+html[data-android] .session-tabs {
+  background: var(--dk-bg, var(--panel));
+  border-color: var(--edge);
 }
-html[data-android='material'] .phone-top button:not(.status-indicator) {
-  border-radius: 18px;
-  background: #00735a12;
-  margin-left: 2px;
+html[data-android] .session-tabs .session-tab {
+  border-radius: 14px;
+  background: transparent;
+  color: var(--dk-on-surface-variant, #64748b);
+}
+html[data-android] .session-tabs .session-tab[data-active='true'] {
+  background: var(--dk-secondary-container, var(--dk-surface-high, #e2e8f0));
+  border-color: transparent;
+  color: var(--dk-on-secondary-container, var(--dk-on-surface, #0f172a));
+}
+html[data-android='miuix'] .session-tabs .session-tab {
+  border-radius: 10px;
+}
+html[data-android] .terminal-keys {
+  background: var(--dk-surface-container, var(--panel));
+  border-color: var(--edge);
+}
+html[data-android] .terminal-keys button {
+  background: var(--dk-surface-high, #e2e8f0);
+  border-color: transparent;
+  color: var(--dk-on-surface, #0f172a);
+}
+html[data-android='material'] .terminal-keys button {
+  border-radius: 14px;
+}
+html[data-android='miuix'] .terminal-keys button {
+  border-radius: 8px;
+}
+html[data-android] .terminal-copy-pill {
+  background: var(--dk-primary, #0284c7);
+  color: var(--dk-on-primary, #ffffff);
+}
+html[data-android] .phone-tools button,
+html[data-android] .phone-tools label {
+  background: var(--dk-surface-container, var(--panel));
+  border-color: var(--edge);
+  color: var(--dk-on-surface, inherit);
 }
 html[data-android='miuix'] .phone-top {
-  font-size: 18px;
-  letter-spacing: -.3px;
-}
-
-html[data-android='material'] .terminal-keys button {
-  background: var(--panel);
-  border-color: var(--edge);
-  border-radius: 18px;
-  color: var(--active);
-}
-html[data-android='material'] .sftp-toolbar {
-  background: var(--panel);
+  font-size: 17px;
+  letter-spacing: -0.2px;
 }

@@ -172,7 +172,7 @@ class MainActivity : ComponentActivity() {
                         if (error == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
                         } else VaultLockScreen(null, error, current, updateSettings,
-                            onUnlock = { _, _, _ -> }, onRetryConnect = { retry++ })
+                            onUnlock = { _, _, _, _ -> }, onRetryConnect = { retry++ })
                     }
                 } else CcSshApp(
                     settings = current,

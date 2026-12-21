@@ -29,8 +29,14 @@ type backupHost struct {
 	JumpHostAlias string `json:"jump_host_alias,omitempty"`
 }
 
-// ExportBackup exports all hosts and snippets into a portable AES-256-GCM encrypted .ccssh bundle.
+// ExportBackup exports all hosts and snippets for the default admin account.
 func (v *Vault) ExportBackup(backupPassword string) ([]byte, error) {
+	return v.ExportBackupForUser(DefaultAdminUserID, backupPassword)
+}
+
+// ExportBackupForUser exports hosts and snippets belonging solely to userID into a portable AES-256-GCM .ccssh bundle.
+func (v *Vault) ExportBackupForUser(userID, backupPassword string) ([]byte, error) {
+	userID = normalizeUserID(userID)
 	if len(backupPassword) < 6 {
 		return nil, errors.New("backup password must be at least 6 characters")
 	}
@@ -42,7 +48,7 @@ func (v *Vault) ExportBackup(backupPassword string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	hosts, err := v.listAllHostsLocked(dek)
+	hosts, err := v.listUserHostsLocked(dek, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +66,7 @@ func (v *Vault) ExportBackup(backupPassword string) ([]byte, error) {
 		})
 	}
 
-	rows, err := v.db.Query(`SELECT id, name, category, command, description, created_at, updated_at FROM snippets ORDER BY category ASC, name ASC`)
+	rows, err := v.db.Query(`SELECT id, name, category, command, description, created_at, updated_at FROM snippets WHERE user_id = ? ORDER BY category ASC, name ASC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -105,9 +111,15 @@ func (v *Vault) ExportBackup(backupPassword string) ([]byte, error) {
 	return json.MarshalIndent(env, "", "  ")
 }
 
-// ImportBackup restores hosts and snippets from an encrypted .ccssh bundle.
-// mode may be "merge" (default) or "replace".
+// ImportBackup restores hosts and snippets for the default admin account.
 func (v *Vault) ImportBackup(data []byte, backupPassword string, mode string) (*ImportResult, error) {
+	return v.ImportBackupForUser(DefaultAdminUserID, data, backupPassword, mode)
+}
+
+// ImportBackupForUser restores hosts and snippets strictly into userID's isolated namespace.
+// mode may be "merge" (default) or "replace".
+func (v *Vault) ImportBackupForUser(userID string, data []byte, backupPassword string, mode string) (*ImportResult, error) {
+	userID = normalizeUserID(userID)
 	if mode != "replace" {
 		mode = "merge"
 	}
@@ -145,16 +157,16 @@ func (v *Vault) ImportBackup(data []byte, backupPassword string, mode string) (*
 	}
 
 	if mode == "replace" {
-		if _, err := v.db.Exec(`DELETE FROM hosts`); err != nil {
+		if _, err := v.db.Exec(`DELETE FROM hosts WHERE user_id = ?`, userID); err != nil {
 			return nil, err
 		}
-		if _, err := v.db.Exec(`DELETE FROM snippets`); err != nil {
+		if _, err := v.db.Exec(`DELETE FROM snippets WHERE user_id = ?`, userID); err != nil {
 			return nil, err
 		}
 	}
 
-	// Load existing aliases so merge updates matching aliases cleanly.
-	existingHosts, err := v.listAllHostsLocked(dek)
+	// Load existing aliases for this user only so merge updates matching aliases cleanly.
+	existingHosts, err := v.listUserHostsLocked(dek, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -174,9 +186,11 @@ func (v *Vault) ImportBackup(data []byte, backupPassword string, mode string) (*
 		if !aliasRE.MatchString(h.Alias) {
 			continue
 		}
+		h.UserID = userID
 		if existingID, ok := aliasToID[h.Alias]; ok {
 			h.ID = existingID
-		} else if h.ID == "" {
+		} else {
+			// Always allocate a fresh ID for new user hosts to avoid cross-user primary key collisions.
 			id, err := randomHex(12)
 			if err != nil {
 				return nil, err
@@ -192,7 +206,7 @@ func (v *Vault) ImportBackup(data []byte, backupPassword string, mode string) (*
 		resolved = append(resolved, resolvedPair{host: &h, jumpAlias: bh.JumpHostAlias})
 	}
 
-	// Second pass: restore multi-hop JumpHostID references by alias.
+	// Second pass: restore multi-hop JumpHostID references by alias within this user's namespace.
 	for _, pair := range resolved {
 		if pair.jumpAlias != "" {
 			if targetID, ok := aliasToID[pair.jumpAlias]; ok && targetID != pair.host.ID {
@@ -212,6 +226,12 @@ func (v *Vault) ImportBackup(data []byte, backupPassword string, mode string) (*
 		if s.Name == "" || s.Command == "" {
 			continue
 		}
+		if s.ID != "" {
+			var owner string
+			if err := v.db.QueryRow(`SELECT user_id FROM snippets WHERE id = ?`, s.ID).Scan(&owner); err == nil && owner != userID {
+				s.ID = "" // avoid colliding with another user's snippet ID
+			}
+		}
 		if s.ID == "" {
 			id, err := randomHex(10)
 			if err != nil {
@@ -227,15 +247,16 @@ func (v *Vault) ImportBackup(data []byte, backupPassword string, mode string) (*
 		}
 		s.UpdatedAt = now
 		_, err := v.db.Exec(`
-			INSERT INTO snippets (id, name, category, command, description, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO snippets (id, user_id, name, category, command, description, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				name = excluded.name,
 				category = excluded.category,
 				command = excluded.command,
 				description = excluded.description,
 				updated_at = excluded.updated_at
-		`, s.ID, s.Name, s.Category, s.Command, s.Description, s.CreatedAt, s.UpdatedAt)
+			WHERE snippets.user_id = excluded.user_id
+		`, s.ID, userID, s.Name, s.Category, s.Command, s.Description, s.CreatedAt, s.UpdatedAt)
 		if err != nil {
 			return nil, err
 		}

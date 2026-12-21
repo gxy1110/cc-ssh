@@ -6,23 +6,37 @@ import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
-import java.util.concurrent.TimeUnit
+
+data class UserInfoDto(
+    val id: String,
+    val username: String,
+    val role: String,
+    val createdAt: Long = 0,
+    val hostCount: Int = 0,
+    val tokenCount: Int = 0,
+) {
+    val isAdmin: Boolean get() = role == "admin"
+}
 
 data class AuthStatusDto(
     val initialized: Boolean,
     val unlocked: Boolean,
     val autoUnlockEnabled: Boolean,
+    val multiUser: Boolean,
     val authenticated: Boolean,
+    val user: UserInfoDto?,
     val version: String,
 )
 
@@ -85,6 +99,78 @@ data class AuditDto(
     val durationMs: Long,
 )
 
+data class DiskMetricDto(
+    val filesystem: String,
+    val mount: String,
+    val totalKb: Long,
+    val usedKb: Long,
+    val availKb: Long,
+    val percent: Double,
+)
+
+data class NetMetricDto(
+    val iface: String,
+    val rxBytes: Long,
+    val txBytes: Long,
+    val rxBps: Double,
+    val txBps: Double,
+)
+
+data class ProcessMetricDto(
+    val pid: String,
+    val user: String,
+    val cpu: String,
+    val mem: String,
+    val command: String,
+)
+
+data class ServerMetricsDto(
+    val hostAlias: String,
+    val os: String,
+    val kernel: String,
+    val arch: String,
+    val uptimeSec: Double,
+    val load1: Double,
+    val load5: Double,
+    val load15: Double,
+    val cpuPercent: Double,
+    val cpuCores: Int,
+    val memTotalKb: Long,
+    val memUsedKb: Long,
+    val memPercent: Double,
+    val swapTotalKb: Long,
+    val swapUsedKb: Long,
+    val disks: List<DiskMetricDto>,
+    val netRxBps: Double,
+    val netTxBps: Double,
+    val netInterfaces: List<NetMetricDto>,
+    val topProcesses: List<ProcessMetricDto>,
+    val collectedAt: Long,
+)
+
+data class SftpEntryDto(
+    val name: String,
+    val path: String,
+    val isDir: Boolean,
+    val isSymlink: Boolean,
+    val size: Long,
+    val mode: String,
+    val permOctal: String,
+    val modTime: Long,
+)
+
+data class SftpListDto(
+    val path: String,
+    val entries: List<SftpEntryDto>,
+)
+
+data class SftpReadDto(
+    val path: String,
+    val content: String,
+    val totalSize: Long,
+    val truncated: Boolean,
+)
+
 class CoreClient(
     baseUrl: String,
     startupCookie: String = "",
@@ -94,6 +180,7 @@ class CoreClient(
     private val origin = this.baseUrl.toHttpUrl()
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     @Volatile private var session: Cookie? = Cookie.parse(origin, startupCookie)
+
     // No password is persisted. A remote cookie is bound to the exact configured origin.
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -172,33 +259,104 @@ class CoreClient(
             }
         }
 
+    private suspend fun callUrlJson(method: String, url: HttpUrl, body: JSONObject? = null): JSONObject =
+        withContext(Dispatchers.IO) {
+            val reqBuilder = Request.Builder().url(url)
+            when (method) {
+                "GET" -> reqBuilder.get()
+                "DELETE" -> reqBuilder.delete()
+                else -> reqBuilder.method(method, (body?.toString() ?: "{}").toRequestBody(jsonType))
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                    throw IOException(msg?.ifBlank { null } ?: "HTTP ${resp.code}")
+                }
+                if (raw.isBlank()) JSONObject() else JSONObject(raw)
+            }
+        }
+
+    // --- Auth & Users ---
+
     suspend fun authStatus(): AuthStatusDto {
         val j = callJson("GET", "/api/auth/status")
+        val uObj = j.optJSONObject("user")
+        val user = uObj?.let {
+            UserInfoDto(
+                id = it.optString("id"),
+                username = it.optString("username"),
+                role = it.optString("role", "user"),
+            )
+        }
         return AuthStatusDto(
             initialized = j.optBoolean("initialized"),
             unlocked = j.optBoolean("unlocked"),
             autoUnlockEnabled = j.optBoolean("auto_unlock_enabled"),
+            multiUser = j.optBoolean("multi_user"),
             authenticated = j.optBoolean("authenticated"),
+            user = user,
             version = j.optString("version", "dev"),
         )
     }
 
-    suspend fun setup(password: String) {
-        callJson("POST", "/api/auth/setup", JSONObject().put("password", password))
+    suspend fun setup(password: String, username: String = "admin") {
+        callJson("POST", "/api/auth/setup", JSONObject().put("username", username.ifBlank { "admin" }).put("password", password))
     }
 
-    suspend fun login(password: String) {
-        callJson("POST", "/api/auth/login", JSONObject().put("password", password))
+    suspend fun login(password: String, username: String = "admin") {
+        callJson("POST", "/api/auth/login", JSONObject().put("username", username.ifBlank { "admin" }).put("password", password))
+    }
+
+    suspend fun logout() {
+        callJson("POST", "/api/auth/logout")
     }
 
     suspend fun lock() {
         callJson("POST", "/api/auth/lock")
     }
 
+    suspend fun changePassword(oldPassword: String, newPassword: String) {
+        callJson("POST", "/api/auth/change-password", JSONObject().put("old_password", oldPassword).put("new_password", newPassword))
+    }
+
     suspend fun setAutoUnlock(enable: Boolean): Boolean {
         val j = callJson("POST", "/api/auth/auto-unlock", JSONObject().put("enable", enable))
         return j.optBoolean("auto_unlock_enabled")
     }
+
+    suspend fun listUsers(): List<UserInfoDto> {
+        val arr = callJson("GET", "/api/users").optJSONArray("users") ?: JSONArray()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    UserInfoDto(
+                        id = o.optString("id"),
+                        username = o.optString("username"),
+                        role = o.optString("role", "user"),
+                        createdAt = o.optLong("created_at"),
+                        hostCount = o.optInt("host_count"),
+                        tokenCount = o.optInt("token_count"),
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun createUser(username: String, password: String, role: String = "user") {
+        callJson("POST", "/api/users", JSONObject().put("username", username).put("password", password).put("role", role))
+    }
+
+    suspend fun deleteUser(id: String) {
+        callJson("DELETE", "/api/users/$id")
+    }
+
+    suspend fun resetUserPassword(id: String, password: String) {
+        callJson("POST", "/api/users/$id/reset-password", JSONObject().put("password", password))
+    }
+
+    // --- Hosts ---
 
     suspend fun listHosts(): List<HostDto> {
         val arr = callJson("GET", "/api/hosts").optJSONArray("hosts") ?: JSONArray()
@@ -219,8 +377,13 @@ class CoreClient(
                         authType = o.optString("auth_type", "password"),
                         hasPassword = o.optBoolean("has_password"),
                         hasPrivateKey = o.optBoolean("has_private_key"),
-                        advanced = HostOptions(o.optString("jump_host_id"), o.optString("proxy_type"),
-                            o.optString("proxy_addr"), o.optString("proxy_user"), o.optInt("keep_alive_sec", 30)),
+                        advanced = HostOptions(
+                            o.optString("jump_host_id"),
+                            o.optString("proxy_type"),
+                            o.optString("proxy_addr"),
+                            o.optString("proxy_user"),
+                            o.optInt("keep_alive_sec", 30),
+                        ),
                     ),
                 )
             }
@@ -275,6 +438,210 @@ class CoreClient(
     suspend fun deleteHost(id: String) {
         callJson("DELETE", "/api/hosts/$id")
     }
+
+    // --- Monitor Telemetry ---
+
+    suspend fun monitorSnapshot(hostId: String): ServerMetricsDto {
+        val o = callJson("GET", "/api/monitor/$hostId")
+        val disks = buildList {
+            val arr = o.optJSONArray("disks") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val d = arr.getJSONObject(i)
+                add(
+                    DiskMetricDto(
+                        filesystem = d.optString("filesystem"),
+                        mount = d.optString("mount"),
+                        totalKb = d.optLong("total_kb"),
+                        usedKb = d.optLong("used_kb"),
+                        availKb = d.optLong("avail_kb"),
+                        percent = d.optDouble("percent", 0.0),
+                    ),
+                )
+            }
+        }
+        val nets = buildList {
+            val arr = o.optJSONArray("net_interfaces") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val n = arr.getJSONObject(i)
+                add(
+                    NetMetricDto(
+                        iface = n.optString("interface"),
+                        rxBytes = n.optLong("rx_bytes"),
+                        txBytes = n.optLong("tx_bytes"),
+                        rxBps = n.optDouble("rx_bps", 0.0),
+                        txBps = n.optDouble("tx_bps", 0.0),
+                    ),
+                )
+            }
+        }
+        val procs = buildList {
+            val arr = o.optJSONArray("top_processes") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val p = arr.getJSONObject(i)
+                add(
+                    ProcessMetricDto(
+                        pid = p.optString("pid"),
+                        user = p.optString("user"),
+                        cpu = p.optString("cpu"),
+                        mem = p.optString("mem"),
+                        command = p.optString("command"),
+                    ),
+                )
+            }
+        }
+        return ServerMetricsDto(
+            hostAlias = o.optString("host_alias"),
+            os = o.optString("os"),
+            kernel = o.optString("kernel"),
+            arch = o.optString("arch"),
+            uptimeSec = o.optDouble("uptime_sec", 0.0),
+            load1 = o.optDouble("load_1", 0.0),
+            load5 = o.optDouble("load_5", 0.0),
+            load15 = o.optDouble("load_15", 0.0),
+            cpuPercent = o.optDouble("cpu_percent", 0.0),
+            cpuCores = o.optInt("cpu_cores", 0),
+            memTotalKb = o.optLong("mem_total_kb"),
+            memUsedKb = o.optLong("mem_used_kb"),
+            memPercent = o.optDouble("mem_percent", 0.0),
+            swapTotalKb = o.optLong("swap_total_kb"),
+            swapUsedKb = o.optLong("swap_used_kb"),
+            disks = disks,
+            netRxBps = o.optDouble("net_rx_bps", 0.0),
+            netTxBps = o.optDouble("net_tx_bps", 0.0),
+            netInterfaces = nets,
+            topProcesses = procs,
+            collectedAt = o.optLong("collected_at"),
+        )
+    }
+
+    // --- Native SFTP ---
+
+    suspend fun sftpList(hostId: String, dirPath: String = ""): SftpListDto {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("list")
+            .addQueryParameter("path", dirPath)
+            .build()
+        val o = callUrlJson("GET", url)
+        val arr = o.optJSONArray("entries") ?: JSONArray()
+        val entries = buildList {
+            for (i in 0 until arr.length()) {
+                val e = arr.getJSONObject(i)
+                add(
+                    SftpEntryDto(
+                        name = e.optString("name"),
+                        path = e.optString("path"),
+                        isDir = e.optBoolean("is_dir"),
+                        isSymlink = e.optBoolean("is_symlink"),
+                        size = e.optLong("size"),
+                        mode = e.optString("mode"),
+                        permOctal = e.optString("perm_octal"),
+                        modTime = e.optLong("mod_time"),
+                    ),
+                )
+            }
+        }
+        return SftpListDto(path = o.optString("path"), entries = entries)
+    }
+
+    suspend fun sftpRead(hostId: String, filePath: String): SftpReadDto {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("read")
+            .addQueryParameter("path", filePath)
+            .build()
+        val o = callUrlJson("GET", url)
+        return SftpReadDto(
+            path = o.optString("path"),
+            content = o.optString("content"),
+            totalSize = o.optLong("total_size"),
+            truncated = o.optBoolean("truncated"),
+        )
+    }
+
+    suspend fun sftpWrite(hostId: String, filePath: String, content: String, backup: Boolean) {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("write")
+            .build()
+        callUrlJson("PUT", url, JSONObject().put("path", filePath).put("content", content).put("backup", backup))
+    }
+
+    suspend fun sftpMkdir(hostId: String, path: String) {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("mkdir")
+            .build()
+        callUrlJson("POST", url, JSONObject().put("path", path))
+    }
+
+    suspend fun sftpRename(hostId: String, oldPath: String, newPath: String) {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("rename")
+            .build()
+        callUrlJson("POST", url, JSONObject().put("old_path", oldPath).put("new_path", newPath))
+    }
+
+    suspend fun sftpChmod(hostId: String, path: String, mode: String) {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("chmod")
+            .build()
+        callUrlJson("POST", url, JSONObject().put("path", path).put("mode", mode))
+    }
+
+    suspend fun sftpRemove(hostId: String, path: String) {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("remove")
+            .addQueryParameter("path", path)
+            .build()
+        callUrlJson("DELETE", url)
+    }
+
+    suspend fun sftpBatchRemove(hostId: String, paths: List<String>) {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("batch-remove")
+            .build()
+        callUrlJson("POST", url, JSONObject().put("paths", JSONArray(paths)))
+    }
+
+    suspend fun sftpBatchChmod(hostId: String, paths: List<String>, mode: String) {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("batch-chmod")
+            .build()
+        callUrlJson("POST", url, JSONObject().put("paths", JSONArray(paths)).put("mode", mode))
+    }
+
+    suspend fun sftpUpload(hostId: String, dirPath: String, files: List<Pair<String, ByteArray>>): Int =
+        withContext(Dispatchers.IO) {
+            val url = origin.newBuilder()
+                .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("upload")
+                .addQueryParameter("path", dirPath.ifBlank { "." })
+                .build()
+            val multi = MultipartBody.Builder().setType(MultipartBody.FORM)
+            val octet = "application/octet-stream".toMediaType()
+            files.forEach { (name, bytes) ->
+                multi.addFormDataPart("files", name, bytes.toRequestBody(octet))
+            }
+            val req = Request.Builder().url(url).post(multi.build()).build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                    throw IOException(msg?.ifBlank { null } ?: "HTTP ${resp.code}")
+                }
+                JSONObject(raw).optInt("uploaded", files.size)
+            }
+        }
+
+    suspend fun sftpPreviewBytes(hostId: String, filePath: String): ByteArray = withContext(Dispatchers.IO) {
+        val url = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("sftp").addPathSegment(hostId).addPathSegment("preview")
+            .addQueryParameter("path", filePath)
+            .build()
+        val req = Request.Builder().url(url).get().build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+            resp.body?.bytes() ?: throw IOException("空响应")
+        }
+    }
+
+    // --- Sessions, Tokens, Audit & Backup ---
 
     suspend fun listSessions(): List<SessionDto> {
         val arr = callJson("GET", "/api/sessions").optJSONArray("sessions") ?: JSONArray()

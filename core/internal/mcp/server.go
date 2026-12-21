@@ -412,7 +412,7 @@ func (s *Server) callTool(ctx context.Context, tok *vault.MCPToken, name string,
 	}
 
 	start := time.Now()
-	scrubber := redact.New(s.vault.CollectSecretsForRedaction())
+	scrubber := redact.New(s.vault.CollectSecretsForRedaction(tok.UserID))
 
 	var (
 		hostAlias string
@@ -463,6 +463,7 @@ func (s *Server) callTool(ctx context.Context, tok *vault.MCPToken, name string,
 		status = "error"
 	}
 	_ = s.vault.AddAudit(vault.AuditEntry{
+		UserID:        tok.UserID,
 		ActorType:     "mcp",
 		ActorID:       tok.ID,
 		ActorName:     tok.Name,
@@ -481,7 +482,7 @@ func (s *Server) toolListServers(tok *vault.MCPToken) toolCallResult {
 	if err != nil {
 		return errResult("failed to list servers")
 	}
-	sessions := s.ssh.Sessions.List()
+	sessions := s.ssh.Sessions.ListForUser(tok.UserID)
 	activeByAlias := make(map[string]int)
 	for _, sess := range sessions {
 		if !sess.Closed {
@@ -670,7 +671,7 @@ func (s *Server) toolPTYOpen(ctx context.Context, tok *vault.MCPToken, raw json.
 	if err != nil {
 		return args.Alias, "", errResult("server alias not found or not authorized")
 	}
-	sess, err := s.ssh.Sessions.OpenPTY(ctx, h.ID, h.Alias, "ai", tok.Name, args.Cols, args.Rows)
+	sess, err := s.ssh.Sessions.OpenPTYForUser(ctx, tok.UserID, h.ID, h.Alias, "ai", tok.Name, args.Cols, args.Rows)
 	if err != nil {
 		return h.Alias, "open pty", errResult(scrubber.SanitizeError(err, h.Alias, h.Address, h.Username, h.ProxyAddr))
 	}
@@ -697,7 +698,7 @@ func (s *Server) toolPTYWrite(tok *vault.MCPToken, raw json.RawMessage, scrubber
 	if err := json.Unmarshal(raw, &args); err != nil || args.SessionID == "" {
 		return "", "", errResult("session_id is required")
 	}
-	sess, ok := s.ssh.Sessions.Get(args.SessionID)
+	sess, ok := s.ssh.Sessions.GetForUser(tok.UserID, args.SessionID)
 	if !ok {
 		return "", args.SessionID, errResult("pty session not found")
 	}
@@ -742,7 +743,7 @@ func (s *Server) toolPTYRead(tok *vault.MCPToken, raw json.RawMessage, scrubber 
 	if err := json.Unmarshal(raw, &args); err != nil || args.SessionID == "" {
 		return "", "", errResult("session_id is required")
 	}
-	sess, ok := s.ssh.Sessions.Get(args.SessionID)
+	sess, ok := s.ssh.Sessions.GetForUser(tok.UserID, args.SessionID)
 	if !ok {
 		return "", args.SessionID, errResult("pty session not found")
 	}
@@ -775,14 +776,14 @@ func (s *Server) toolPTYClose(tok *vault.MCPToken, raw json.RawMessage) (string,
 	if err := json.Unmarshal(raw, &args); err != nil || args.SessionID == "" {
 		return "", "", errResult("session_id is required")
 	}
-	sess, ok := s.ssh.Sessions.Get(args.SessionID)
+	sess, ok := s.ssh.Sessions.GetForUser(tok.UserID, args.SessionID)
 	if !ok {
 		return "", args.SessionID, errResult("pty session not found")
 	}
 	if _, err := s.vault.ResolveHostForAI(tok, sess.HostAlias); err != nil {
 		return "", args.SessionID, errResult("pty session not authorized")
 	}
-	_ = s.ssh.Sessions.CloseSession(args.SessionID)
+	_ = s.ssh.Sessions.CloseSessionForUser(tok.UserID, args.SessionID)
 	return sess.HostAlias, "session=" + args.SessionID, jsonResult(map[string]any{
 		"session_id": args.SessionID,
 		"closed":     true,

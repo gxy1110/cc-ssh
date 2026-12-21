@@ -19,6 +19,7 @@ const maxScrollbackBytes = 256 * 1024
 // SessionInfo is the public metadata view of an active PTY session (safe for UI & AI watch).
 type SessionInfo struct {
 	ID           string `json:"id"`
+	UserID       string `json:"user_id,omitempty"`
 	HostID       string `json:"host_id"`
 	HostAlias    string `json:"host_alias"`
 	OwnerType    string `json:"owner_type"` // "human" | "ai"
@@ -36,6 +37,7 @@ type SessionInfo struct {
 // and human takeover support for AI-created sessions.
 type PTYSession struct {
 	ID        string
+	UserID    string
 	HostID    string
 	HostAlias string
 	OwnerType string
@@ -76,8 +78,16 @@ func newSessionID() string {
 	return "pty_" + hex.EncodeToString(b)
 }
 
-// OpenPTY opens a new interactive SSH PTY session and registers it in the hub.
+// OpenPTY opens a new interactive SSH PTY session under the default admin user.
 func (h *SessionHub) OpenPTY(ctx context.Context, hostID, hostAlias, ownerType, ownerName string, cols, rows int) (*PTYSession, error) {
+	return h.OpenPTYForUser(ctx, "admin", hostID, hostAlias, ownerType, ownerName, cols, rows)
+}
+
+// OpenPTYForUser opens a new interactive SSH PTY session strictly scoped to userID.
+func (h *SessionHub) OpenPTYForUser(ctx context.Context, userID, hostID, hostAlias, ownerType, ownerName string, cols, rows int) (*PTYSession, error) {
+	if userID == "" {
+		userID = "admin"
+	}
 	if cols <= 0 {
 		cols = 120
 	}
@@ -135,6 +145,7 @@ func (h *SessionHub) OpenPTY(ctx context.Context, hostID, hostAlias, ownerType, 
 	now := time.Now().Unix()
 	ps := &PTYSession{
 		ID:           newSessionID(),
+		UserID:       userID,
 		HostID:       hostID,
 		HostAlias:    hostAlias,
 		OwnerType:    ownerType,
@@ -237,6 +248,7 @@ func (ps *PTYSession) Info() SessionInfo {
 	defer ps.mu.Unlock()
 	return SessionInfo{
 		ID:           ps.ID,
+		UserID:       ps.UserID,
 		HostID:       ps.HostID,
 		HostAlias:    ps.HostAlias,
 		OwnerType:    ps.OwnerType,
@@ -385,12 +397,45 @@ func (h *SessionHub) Get(id string) (*PTYSession, bool) {
 	return ps, ok
 }
 
+// GetForUser retrieves a session by ID only if it belongs to userID.
+func (h *SessionHub) GetForUser(userID, id string) (*PTYSession, bool) {
+	if userID == "" {
+		userID = "admin"
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ps, ok := h.sessions[id]
+	if !ok || ps.UserID != userID {
+		return nil, false
+	}
+	return ps, true
+}
+
 // List returns metadata for all active (and recently closed) sessions, newest first.
 func (h *SessionHub) List() []SessionInfo {
 	h.mu.RLock()
 	out := make([]SessionInfo, 0, len(h.sessions))
 	for _, ps := range h.sessions {
 		out = append(out, ps.Info())
+	}
+	h.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt > out[j].CreatedAt
+	})
+	return out
+}
+
+// ListForUser returns metadata only for sessions owned by userID, newest first.
+func (h *SessionHub) ListForUser(userID string) []SessionInfo {
+	if userID == "" {
+		userID = "admin"
+	}
+	h.mu.RLock()
+	out := make([]SessionInfo, 0)
+	for _, ps := range h.sessions {
+		if ps.UserID == userID {
+			out = append(out, ps.Info())
+		}
 	}
 	h.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
@@ -411,6 +456,41 @@ func (h *SessionHub) CloseSession(id string) error {
 		return errors.New("session not found")
 	}
 	return ps.Close()
+}
+
+// CloseSessionForUser closes and removes a session only if owned by userID.
+func (h *SessionHub) CloseSessionForUser(userID, id string) error {
+	if userID == "" {
+		userID = "admin"
+	}
+	h.mu.Lock()
+	ps, ok := h.sessions[id]
+	if !ok || ps.UserID != userID {
+		h.mu.Unlock()
+		return errors.New("session not found")
+	}
+	delete(h.sessions, id)
+	h.mu.Unlock()
+	return ps.Close()
+}
+
+// CloseUserSessions terminates every tracked PTY session belonging to userID.
+func (h *SessionHub) CloseUserSessions(userID string) {
+	if userID == "" {
+		userID = "admin"
+	}
+	h.mu.Lock()
+	var targets []*PTYSession
+	for k, ps := range h.sessions {
+		if ps.UserID == userID {
+			targets = append(targets, ps)
+			delete(h.sessions, k)
+		}
+	}
+	h.mu.Unlock()
+	for _, ps := range targets {
+		_ = ps.Close()
+	}
 }
 
 // CloseAll terminates every tracked PTY session.

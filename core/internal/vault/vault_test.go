@@ -151,3 +151,91 @@ func TestVaultLifecycleEncryptionAndStrictAIIsolation(t *testing.T) {
 		t.Fatalf("expected JumpHostID remapped to %s, got %s", restoredHome.ID, restoredFinance.JumpHostID)
 	}
 }
+
+func TestMultiUserStrictDataIsolation(t *testing.T) {
+	dir := t.TempDir()
+	v, err := Open(filepath.Join(dir, "multi.db"), "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer v.Close()
+
+	admin, err := v.SetupWithUser("admin", "AdminSecret1!")
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	bob, err := v.CreateUser(CreateUserRequest{Username: "bob", Password: "BobSecret1!", Role: RoleUser})
+	if err != nil {
+		t.Fatalf("create bob: %v", err)
+	}
+
+	// Both users can save hosts with the SAME alias without colliding.
+	hAdmin, err := v.SaveHostForUser(admin.ID, SaveHostInput{
+		Alias: "prod-01", Address: "10.0.0.1", Port: 22, Username: "root", Password: "AdminHostPwd!", AIEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("save admin host: %v", err)
+	}
+	hBob, err := v.SaveHostForUser(bob.ID, SaveHostInput{
+		Alias: "prod-01", Address: "10.0.0.2", Port: 22, Username: "bob", Password: "BobHostPwd!", AIEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("save bob host: %v", err)
+	}
+	if hAdmin.ID == hBob.ID {
+		t.Fatal("host IDs must be distinct across users")
+	}
+
+	// Cross-user host lookup / delete / jump host reference must fail.
+	if _, err := v.GetHostByIDForUser(bob.ID, hAdmin.ID); err != ErrHostNotFound {
+		t.Fatalf("bob must not access admin host, got %v", err)
+	}
+	if err := v.DeleteHostForUser(bob.ID, hAdmin.ID); err != ErrHostNotFound {
+		t.Fatalf("bob must not delete admin host, got %v", err)
+	}
+	if _, err := v.SaveHostForUser(bob.ID, SaveHostInput{
+		Alias: "pivot", Address: "10.0.0.3", Port: 22, Username: "bob", JumpHostID: hAdmin.ID,
+	}); err == nil {
+		t.Fatal("bob must not reference admin's host as JumpHostID")
+	}
+
+	// MCP tokens strictly isolate per user.
+	_, rawBobTok, err := v.CreateMCPTokenForUser(bob.ID, CreateTokenRequest{Name: "bob-ai"})
+	if err != nil {
+		t.Fatalf("create bob token: %v", err)
+	}
+	bobTok, err := v.AuthenticateMCPToken(rawBobTok)
+	if err != nil || bobTok.UserID != bob.ID {
+		t.Fatalf("bob token auth failed: %+v %v", bobTok, err)
+	}
+	resolved, err := v.ResolveHostForAI(bobTok, "prod-01")
+	if err != nil || resolved.ID != hBob.ID || resolved.Address != "10.0.0.2" {
+		t.Fatalf("bob MCP resolved wrong host: %+v %v", resolved, err)
+	}
+
+	// Replace backup import for bob must not wipe admin's hosts.
+	bundle, err := v.ExportBackupForUser(bob.ID, "BackupPass1!")
+	if err != nil {
+		t.Fatalf("export bob: %v", err)
+	}
+	if _, err := v.ImportBackupForUser(bob.ID, bundle, "BackupPass1!", "replace"); err != nil {
+		t.Fatalf("import bob replace: %v", err)
+	}
+	adminHosts, err := v.ListHostsForUser(admin.ID)
+	if err != nil || len(adminHosts) != 1 || adminHosts[0].ID != hAdmin.ID {
+		t.Fatalf("admin hosts corrupted after bob replace import: %+v %v", adminHosts, err)
+	}
+
+	// Deleting bob cascades only bob's data and preserves admin's.
+	deletedHostIDs, err := v.DeleteUser(bob.ID)
+	if err != nil || len(deletedHostIDs) != 1 {
+		t.Fatalf("delete bob failed: ids=%v err=%v", deletedHostIDs, err)
+	}
+	if _, err := v.AuthenticateMCPToken(rawBobTok); err == nil {
+		t.Fatal("deleted user's MCP token must be invalidated")
+	}
+	adminHosts, _ = v.ListHostsForUser(admin.ID)
+	if len(adminHosts) != 1 {
+		t.Fatalf("expected admin host preserved, got %d", len(adminHosts))
+	}
+}

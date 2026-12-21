@@ -27,6 +27,10 @@ const titles = {
 };
 export type NavView = keyof typeof titles;
 export const embedded = new URLSearchParams(location.search).get('embedded') === 'android';
+let embeddedSignalSeq = 0;
+export function emitEmbeddedSignal(kind: string) {
+  document.title = `cc-ssh:${kind}:${++embeddedSignalSeq}`;
+}
 type Go = (v: NavView) => void;
 
 function viewport() {
@@ -86,10 +90,22 @@ type HeaderProps = {
 export function MobileHeader({ nav, go, active, fileAlias, count, focus, toggleFocus, toolsRef }: HeaderProps) {
   return (
     <header className="phone-top">
-      {nav !== 'terminal' && nav !== 'hosts' && (
-        <button aria-label="返回终端" onClick={() => go('terminal')}>
+      {embedded && nav === 'terminal' ? (
+        <button
+          aria-label="返回"
+          onClick={() => {
+            emitEmbeddedSignal('exit');
+          }}
+        >
           <ChevronLeft size={20} />
         </button>
+      ) : (
+        nav !== 'terminal' &&
+        nav !== 'hosts' && (
+          <button aria-label="返回终端" onClick={() => go('terminal')}>
+            <ChevronLeft size={20} />
+          </button>
+        )
       )}
       <div className="flex-1 min-w-0">
         <div className="font-semibold truncate">
@@ -106,7 +122,7 @@ export function MobileHeader({ nav, go, active, fileAlias, count, focus, toggleF
         )}
       </div>
       {embedded && (nav === 'files' || (nav === 'terminal' && !focus)) && (
-        <button aria-label="选择主机" onClick={() => { document.title = 'cc-ssh:pick'; }}><Server size={19} /></button>
+        <button aria-label="选择主机" onClick={() => { emitEmbeddedSignal('pick'); }}><Server size={19} /></button>
       )}
       {nav === 'terminal' && (
         <>

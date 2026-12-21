@@ -23,13 +23,13 @@ import {
   PanelLeftOpen,
 } from 'lucide-react';
 import { api } from './api';
-import type { AuthStatus, FileEntry, HostPublic, SessionInfo } from './types';
+import type { AndroidPalette, AuthStatus, FileEntry, HostPublic, SessionInfo } from './types';
 import { LockScreen } from './components/LockScreen';
 import { HostModal } from './components/HostModal';
 import { TerminalPane, QUICK_KEYS, type TerminalCommandBus } from './components/TerminalPane';
 import { MonitorSidebar } from './components/MonitorSidebar';
 import { SftpPanel } from './components/SftpPanel';
-import { embedded, MobileDock, MobileHeader, Tools, useViewport, type NavView } from './components/MobileWorkspace';
+import { embedded, emitEmbeddedSignal, MobileDock, MobileHeader, Tools, useViewport, type NavView } from './components/MobileWorkspace';
 import { ImagePreviewModal } from './components/ImagePreviewModal';
 import { SnippetsPanel } from './components/SnippetsPanel';
 import { MCPPanel } from './components/MCPPanel';
@@ -70,6 +70,7 @@ export default function App() {
   const restored = useRef(false);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [dark, setDark] = useState(() => localStorage.getItem('cc-ssh-theme') === 'dark');
+  const [androidPalette, setAndroidPalette] = useState<AndroidPalette | null>(null);
 
   const [hosts, setHosts] = useState<HostPublic[]>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -359,19 +360,44 @@ export default function App() {
     let generation = 0;
     const receive = async () => {
       const android = window as Window & {
-        sshCommand?: { view?: 'files' | 'terminal'; session?: string; host?: string; dark: boolean; material?: boolean };
+        sshCommand?: {
+          view?: 'files' | 'terminal';
+          session?: string;
+          host?: string;
+          dark: boolean;
+          material?: boolean;
+          palette?: AndroidPalette;
+        };
       };
       const cmd = android.sshCommand;
       if (!cmd) return;
       delete android.sshCommand;
       document.documentElement.dataset.android = cmd.material ? 'material' : 'miuix';
+      if (cmd.palette) {
+        setAndroidPalette(cmd.palette);
+        const root = document.documentElement.style;
+        root.setProperty('--dk-bg', cmd.palette.bg);
+        root.setProperty('--dk-surface', cmd.palette.surface);
+        root.setProperty('--dk-surface-container', cmd.palette.surfaceContainer);
+        root.setProperty('--dk-surface-high', cmd.palette.surfaceHigh);
+        root.setProperty('--dk-on-surface', cmd.palette.onSurface);
+        root.setProperty('--dk-on-surface-variant', cmd.palette.onSurfaceVariant);
+        root.setProperty('--dk-primary', cmd.palette.primary);
+        root.setProperty('--dk-on-primary', cmd.palette.onPrimary);
+        root.setProperty('--dk-primary-container', cmd.palette.primaryContainer);
+        root.setProperty('--dk-on-primary-container', cmd.palette.onPrimaryContainer);
+        root.setProperty('--dk-secondary-container', cmd.palette.secondaryContainer);
+        root.setProperty('--dk-on-secondary-container', cmd.palette.onSecondaryContainer);
+        root.setProperty('--dk-outline', cmd.palette.outline);
+        root.setProperty('--dk-error', cmd.palette.error);
+      }
       setDark(cmd.dark);
       if (!cmd.view) return;
       const seq = ++generation;
       setFocus(false);
       if (cmd.view === 'files') setFileHostId(cmd.host ?? null);
       setPage(cmd.view);
-      document.title = 'cc-ssh:' + cmd.view;
+      emitEmbeddedSignal(cmd.view);
       if (cmd.session) {
         try {
           const { sessions } = await api.listSessions();
@@ -439,11 +465,16 @@ export default function App() {
         return;
       }
     }
-    if (embedded && openTabs.length === 1) document.title = 'cc-ssh:empty';
-    setOpenTabs((prev) => prev.filter((t) => t.id !== tab.id));
-    setActiveTabId((current) =>
-      current === tab.id ? ([...openTabs].reverse().find((t) => t.id !== tab.id)?.id ?? null) : current,
-    );
+    setOpenTabs((prev) => {
+      const remaining = prev.filter((t) => t.id !== tab.id);
+      if (embedded && remaining.length === 0) {
+        queueMicrotask(() => emitEmbeddedSignal('empty'));
+      }
+      setActiveTabId((current) =>
+        current === tab.id ? (remaining[remaining.length - 1]?.id ?? null) : current,
+      );
+      return remaining;
+    });
   };
 
   const handleSessionUpdated = useCallback((updated: SessionInfo) => {
@@ -548,7 +579,7 @@ export default function App() {
           toolsRef={setTools}
           nav={nav}
           go={(view) => {
-            if (embedded && view === 'terminal' && !openTabs.length) document.title = 'cc-ssh:empty';
+            if (embedded && view === 'terminal' && !openTabs.length) emitEmbeddedSignal('empty');
             else setPage(view);
           }}
           count={openTabs.length}
@@ -891,64 +922,80 @@ export default function App() {
               {/* Tab Bar */}
               <div
                 className={
-                  mobile && (focus || openTabs.length <= 1)
+                  mobile && (focus || openTabs.length === 0)
                     ? 'hidden'
-                    : 'session-tabs h-9 shrink-0 flex items-center gap-1 px-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/50 overflow-x-auto'
+                    : 'session-tabs h-9 shrink-0 flex items-center gap-1.5 px-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/50 overflow-x-auto'
                 }
               >
                 {openTabs.length === 0 ? (
                   <span className="text-xs text-slate-400 px-2">点击左侧主机即可建立 SSH 终端连接</span>
                 ) : (
-                  openTabs.map((t) => {
-                    const isAct = t.id === activeTabId;
-                    return (
-                      <div
-                        key={t.id}
-                        draggable={!mobile}
-                        onDragStart={() => {
-                          draggedTab.current = t.id;
-                        }}
-                        onDragOver={(ev) => ev.preventDefault()}
-                        onDrop={(ev) => {
-                          ev.preventDefault();
-                          const src = openTabs.find((x) => x.id === draggedTab.current);
-                          if (!src || src === t) return;
-                          const next = openTabs.filter((x) => x.id !== src.id);
-                          next.splice(openTabs.indexOf(t), 0, src);
-                          setOpenTabs(next);
-                        }}
-                        onDragEnd={() => {
-                          draggedTab.current = null;
-                        }}
-                        onDoubleClick={() => {
-                          const host = hosts.find((h) => h.id === t.host_id);
-                          if (!mobile && host && t.owner_type === 'human') void openHostTerminal(host);
-                        }}
-                        onClick={() => setActiveTabId(t.id)}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs cursor-pointer shrink-0 border ${
-                          isAct
-                            ? 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white font-medium'
-                            : 'border-transparent text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
-                        }`}
-                      >
-                        {t.owner_type === 'ai' ? (
-                          <Bot className="w-3.5 h-3.5 text-sky-500" />
-                        ) : (
-                          <TerminalIcon className="w-3.5 h-3.5 text-emerald-500" />
-                        )}
-                        <span>{t.host_alias}</span>
-                        <button
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            void closeTab(t, true);
+                  <>
+                    {openTabs.map((t) => {
+                      const isAct = t.id === activeTabId;
+                      return (
+                        <div
+                          key={t.id}
+                          draggable={!mobile}
+                          onDragStart={() => {
+                            draggedTab.current = t.id;
                           }}
-                          className="p-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-400 cursor-pointer"
+                          onDragOver={(ev) => ev.preventDefault()}
+                          onDrop={(ev) => {
+                            ev.preventDefault();
+                            const src = openTabs.find((x) => x.id === draggedTab.current);
+                            if (!src || src === t) return;
+                            const next = openTabs.filter((x) => x.id !== src.id);
+                            next.splice(openTabs.indexOf(t), 0, src);
+                            setOpenTabs(next);
+                          }}
+                          onDragEnd={() => {
+                            draggedTab.current = null;
+                          }}
+                          onDoubleClick={() => {
+                            const host = hosts.find((h) => h.id === t.host_id);
+                            if (!mobile && host && t.owner_type === 'human') void openHostTerminal(host);
+                          }}
+                          onClick={() => setActiveTabId(t.id)}
+                          data-active={isAct ? 'true' : 'false'}
+                          className={`session-tab inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-md text-xs cursor-pointer shrink-0 border ${
+                            isAct
+                              ? 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white font-medium'
+                              : 'border-transparent text-slate-500 hover:bg-slate-200/60 dark:hover:bg-slate-800/60'
+                          }`}
                         >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                    );
-                  })
+                          {t.owner_type === 'ai' ? (
+                            <Bot className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                          ) : (
+                            <TerminalIcon className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                          )}
+                          <span className="max-w-[120px] truncate">{t.host_alias}</span>
+                          <button
+                            aria-label={'关闭 ' + t.host_alias}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void closeTab(t, true);
+                            }}
+                            className="tab-close p-1 rounded-full hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-400 cursor-pointer shrink-0"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {mobile && (
+                      <button
+                        aria-label="新建终端会话"
+                        onClick={() => {
+                          if (embedded) emitEmbeddedSignal('pick');
+                          else setPage('hosts');
+                        }}
+                        className="tab-add inline-flex items-center justify-center w-7 h-7 rounded-full text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800 shrink-0 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
 
@@ -987,7 +1034,7 @@ export default function App() {
                       <TerminalIcon className="text-sky-500" size={32} />
                       <div className="font-semibold">暂无打开的 SSH 会话</div>
                       {embedded ? (
-                        <button className="bg-sky-600 text-white rounded-xl px-5" onClick={() => { document.title = 'cc-ssh:empty'; }}>选择主机</button>
+                        <button className="bg-sky-600 text-white rounded-xl px-5" onClick={() => { emitEmbeddedSignal('empty'); }}>选择主机</button>
                       ) : (
                         <button className="bg-sky-600 text-white rounded-xl px-5" onClick={() => setPage('hosts')}>
                           选择主机
@@ -1040,6 +1087,7 @@ export default function App() {
                             <TerminalPane
                               session={t}
                               dark={dark}
+                              palette={androidPalette}
                               active={t.id === activeTabId}
                               visible={isVisible && nav === 'terminal'}
                               touch={mobile}

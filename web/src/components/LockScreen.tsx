@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Lock, Terminal, KeyRound, Loader2, Sun, Moon } from 'lucide-react';
+import { ShieldCheck, Lock, Terminal, KeyRound, Loader2, Sun, Moon, User } from 'lucide-react';
 import { api } from '../api';
 import type { AuthStatus } from '../types';
 
@@ -11,6 +11,7 @@ interface Props {
 }
 
 export const LockScreen: React.FC<Props> = ({ status, dark, onToggleDark, onAuthenticated }) => {
+  const [username, setUsername] = useState(() => localStorage.getItem('cc-ssh-last-user') || 'admin');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [loading, setLoading] = useState(false);
@@ -21,23 +22,25 @@ export const LockScreen: React.FC<Props> = ({ status, dark, onToggleDark, onAuth
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const user = username.trim() || 'admin';
     if (isSetup) {
       if (password.length < 6) {
-        setError('主密码至少需要 6 位字符');
+        setError('密码至少需要 6 位字符');
         return;
       }
       if (password !== confirm) {
-        setError('两次输入的主密码不一致');
+        setError('两次输入的密码不一致');
         return;
       }
     }
     setLoading(true);
     try {
       if (isSetup) {
-        await api.setup(password);
+        await api.setup(password, user);
       } else {
-        await api.login(password);
+        await api.login(password, user);
       }
+      localStorage.setItem('cc-ssh-last-user', user);
       onAuthenticated();
     } catch (err) {
       setError(err instanceof Error ? err.message : '验证失败');
@@ -83,7 +86,24 @@ export const LockScreen: React.FC<Props> = ({ status, dark, onToggleDark, onAuth
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              {isSetup ? '设置主密码' : '主密码'}
+              {isSetup ? '管理员用户名' : '用户名'}
+            </label>
+            <div className="relative">
+              <User className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="默认 admin"
+                className="w-full rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 pl-9 pr-3 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+              {isSetup ? '设置密码' : '密码'}
             </label>
             <div className="relative">
               <KeyRound className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -93,7 +113,7 @@ export const LockScreen: React.FC<Props> = ({ status, dark, onToggleDark, onAuth
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="至少 6 位高强度主密码"
+                placeholder="至少 6 位高强度密码"
                 className="w-full rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 pl-9 pr-3 py-2.5 text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500"
               />
             </div>

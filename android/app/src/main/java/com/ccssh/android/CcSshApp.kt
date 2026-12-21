@@ -1,66 +1,39 @@
 package com.ccssh.android
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import dev.daji.designkit.core.theme.DkUiMode
-import dev.daji.designkit.ui.DkIcon
-import dev.daji.designkit.ui.DkText
-import dev.daji.designkit.ui.DkTextStyle
-import com.ccssh.android.ui.WorkspaceHome
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
-import com.ccssh.android.ui.WorkspaceRequest
-import com.ccssh.android.data.CoreMode
-import kotlinx.coroutines.CancellationException
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
-import com.ccssh.android.core.AuditDto
-import com.ccssh.android.core.AuthStatusDto
-import com.ccssh.android.core.CoreClient
-import com.ccssh.android.core.HostDto
-import com.ccssh.android.core.SessionDto
-import com.ccssh.android.core.TokenDto
+import com.ccssh.android.core.*
 import com.ccssh.android.data.AppSettings
-import com.ccssh.android.ui.CcSshIcons
-import com.ccssh.android.ui.HostsTabScreen
-import com.ccssh.android.ui.McpTabScreen
-import com.ccssh.android.ui.SettingsTabScreen
-import com.ccssh.android.ui.TerminalWorkspacePane
-import com.ccssh.android.ui.VaultLockScreen
+import com.ccssh.android.data.CoreMode
+import com.ccssh.android.ui.*
 import dev.daji.designkit.core.theme.DkTheme
-import dev.daji.designkit.ui.DkBottomBar
-import dev.daji.designkit.ui.DkChromeState
-import dev.daji.designkit.ui.DkLayout
-import dev.daji.designkit.ui.DkNavItem
-import dev.daji.designkit.ui.DkNavigationRail
-import dev.daji.designkit.ui.LocalDkBackdrop
-import dev.daji.designkit.ui.LocalDkBottomBarVisible
-import dev.daji.designkit.ui.dkColors
+import dev.daji.designkit.core.theme.DkUiMode
+import dev.daji.designkit.ui.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.utils.PagerNavigationSpringSpec
 
 private enum class RootTab(val labelRes: Int) {
     Hosts(R.string.nav_hosts),
@@ -101,15 +74,24 @@ fun CcSshApp(
     var sessions by remember(client) { mutableStateOf<List<SessionDto>>(emptyList()) }
     var tokens by remember(client) { mutableStateOf<List<TokenDto>>(emptyList()) }
     var audits by remember(client) { mutableStateOf<List<AuditDto>>(emptyList()) }
-    var tab by remember { mutableStateOf(RootTab.Hosts) }
+    var users by remember(client) { mutableStateOf<List<UserInfoDto>>(emptyList()) }
+    var telemetry by remember(client) { mutableStateOf<Map<String, HostTelemetry>>(emptyMap()) }
+
+    val pagerState = rememberPagerState(pageCount = { RootTab.entries.size })
+    var requestedTab by remember { mutableStateOf<Int?>(null) }
     var mcp by remember { mutableStateOf(false) }
-    var workspace by remember { mutableStateOf<WorkspaceRequest?>(null) }
+    var usersScreen by remember { mutableStateOf(false) }
+
+    // Full-screen terminal overlay state (hides bottom bar while preserving live WebView across visits)
+    var workspace by remember(client) { mutableStateOf<WorkspaceRequest?>(null) }
     var hasTerminal by remember(client) { mutableStateOf(false) }
-    var fileHost by remember(client) { mutableStateOf<String?>(null) }
-    var chooseHost by remember(client) { mutableStateOf(false) }
-    var immersive by remember { mutableStateOf(false) }
+    var terminalOpen by remember(client) { mutableStateOf(false) }
+    var fileHostId by remember(client) { mutableStateOf<String?>(null) }
     var opening by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
+    var telemetryRefresh by remember { mutableIntStateOf(0) }
+
+    val currentTab = RootTab.entries[pagerState.currentPage]
 
     suspend fun refreshStatus() {
         try {
@@ -123,32 +105,46 @@ fun CcSshApp(
             connectError = e.message ?: "无法连接到主机库"
         }
         if (authStatus?.authenticated != true) {
-            tab = RootTab.Hosts
-            immersive = false
             mcp = false
+            usersScreen = false
             workspace = null
             hasTerminal = false
-            fileHost = null
-            chooseHost = false
+            terminalOpen = false
+            fileHostId = null
             hosts = emptyList()
             sessions = emptyList()
             tokens = emptyList()
             audits = emptyList()
+            users = emptyList()
+            telemetry = emptyMap()
         }
     }
 
     LaunchedEffect(client) { refreshStatus() }
-    LaunchedEffect(authStatus?.authenticated, refresh, tab, mcp) {
+
+    // Primary data sync loop (hosts, sessions, MCP, users)
+    LaunchedEffect(authStatus?.authenticated, refresh, currentTab, mcp, usersScreen) {
         if (authStatus?.authenticated != true) return@LaunchedEffect
         try {
-            if (tab == RootTab.Hosts) hosts = client.listHosts()
+            if (hosts.isEmpty() || currentTab == RootTab.Hosts || currentTab == RootTab.Terminal || currentTab == RootTab.Files) {
+                hosts = client.listHosts()
+            }
             if (mcp) {
                 tokens = client.listTokens()
                 audits = client.listAudit(50)
             }
+            if (usersScreen && authStatus?.user?.isAdmin != false) {
+                users = client.listUsers()
+            }
             while (true) {
-                val listing = mcp || tab == RootTab.Hosts
-                if (listing) sessions = client.listSessions()
+                val listing = mcp || currentTab == RootTab.Hosts || currentTab == RootTab.Terminal
+                if (listing) {
+                    val liveList = client.listSessions()
+                    sessions = liveList
+                    if (liveList.any { it.ownerType == "human" && !it.closed }) {
+                        hasTerminal = true
+                    }
+                }
                 delay(if (listing) 6000 else 30000)
                 if (!listing && !client.authStatus().authenticated) {
                     refreshStatus()
@@ -158,18 +154,64 @@ fun CcSshApp(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             onShowMessage(e.message ?: "刷新失败")
-            // Do not discard a live WebView or unsaved editor on a temporary outage.
             delay(3000)
             try {
                 if (!client.authStatus().authenticated) refreshStatus() else refresh++
-            } catch (_: java.io.IOException) { refresh++ }
+            } catch (_: java.io.IOException) {
+                refresh++
+            }
         }
     }
 
-    // Move the existing WebView between the two theme trees, retaining all PTYs and edits.
-    val workspaceSlot = remember(client) {
-        androidx.compose.runtime.movableContentOf<@Composable () -> Unit> { content -> content() }
+    // ServerBox-style auto-connect telemetry polling on app launch & while viewing Hosts tab
+    val hostIds = remember(hosts) { hosts.map { it.id } }
+    val onHostsScreen = currentTab == RootTab.Hosts && !terminalOpen && !mcp && !usersScreen
+    LaunchedEffect(authStatus?.authenticated, hostIds, onHostsScreen, telemetryRefresh) {
+        if (authStatus?.authenticated != true || hosts.isEmpty() || !onHostsScreen) return@LaunchedEffect
+        val sem = Semaphore(4)
+        suspend fun probeAll() = coroutineScope {
+            hosts.map { h ->
+                async {
+                    sem.withPermit {
+                        if (telemetry[h.id] == null) {
+                            telemetry = telemetry + (h.id to HostTelemetry.Loading)
+                        }
+                        val next = try {
+                            HostTelemetry.Online(client.monitorSnapshot(h.id))
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            HostTelemetry.Offline(e.message ?: "连接超时")
+                        }
+                        telemetry = telemetry + (h.id to next)
+                    }
+                }
+            }.awaitAll()
+        }
+        probeAll()
+        while (true) {
+            delay(10_000)
+            probeAll()
+        }
     }
+
+    fun probeSingleHost(hostId: String) {
+        scope.launch {
+            telemetry = telemetry + (hostId to HostTelemetry.Loading)
+            val next = try {
+                HostTelemetry.Online(client.monitorSnapshot(hostId))
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                HostTelemetry.Offline(e.message ?: "连接失败")
+            }
+            telemetry = telemetry + (hostId to next)
+        }
+    }
+
+    // Move the existing WebView across theme changes, retaining all PTYs.
+    val workspaceSlot = remember(client) {
+        movableContentOf<@Composable () -> Unit> { content -> content() }
+    }
+
     DkTheme(uiMode = settings.style, config = themeConfig) {
         val colors = dkColors()
 
@@ -185,8 +227,9 @@ fun CcSshApp(
                 errorMessage = connectError,
                 settings = settings,
                 onChangeSettings = onChangeSettings,
-                onUnlock = { pwd, isSetup, rememberDevice ->
-                    if (isSetup) client.setup(pwd) else client.login(pwd)
+                onUnlock = { username, pwd, isSetup, rememberDevice ->
+                    if (isSetup) client.setup(pwd, username) else client.login(pwd, username)
+                    onChangeSettings { it.copy(lastUsername = username) }
                     if (settings.coreMode == CoreMode.Local) {
                         onChangeSettings { it.copy(rememberDevice = rememberDevice) }
                         try {
@@ -203,157 +246,305 @@ fun CcSshApp(
         }
 
         val chrome = remember { RootTab.entries.map { DkChromeState() } }
-        val active = chrome[tab.ordinal]
-        val inWorkspace = tab == RootTab.Terminal || tab == RootTab.Files
-        // Keep the platform WebView out of the backdrop capture entirely.
-        val picking = inWorkspace && chooseHost
+        val activeChrome = chrome[pagerState.currentPage]
         val material = settings.style == DkUiMode.Material
-        val glass = !material && !inWorkspace && !useRail && settings.glass && isRuntimeShaderSupported()
+        val glass = !useRail && settings.glass && isRuntimeShaderSupported()
         val backdrop = if (glass) rememberLayerBackdrop() else null
         val navItems = RootTab.entries.map { DkNavItem(stringResource(it.labelRes), it.icon) }
         val hostsList = rememberLazyListState()
+        val terminalList = rememberLazyListState()
+        val filesList = rememberLazyListState()
         val mcpList = rememberLazyListState()
         val settingsList = rememberLazyListState()
 
-        fun navigate(target: RootTab, session: String? = null, host: String? = null) {
-            if (session != null) {
-                hasTerminal = true
-                fileHost = null
-            }
-            if (host != null) fileHost = host
-            chooseHost = when (target) {
-                RootTab.Terminal -> !hasTerminal
-                RootTab.Files -> fileHost == null && !hasTerminal
-                else -> false
-            }
-            mcp = false
-            immersive = false
-            tab = target
-            chrome[target.ordinal].bottomBarVisible = true
-            if (!chooseHost && (target == RootTab.Terminal || target == RootTab.Files)) {
-                workspace = WorkspaceRequest(if (target == RootTab.Files) "files" else "terminal",
-                    session, (workspace?.sequence ?: 0) + 1, if (target == RootTab.Files) fileHost else null)
+        LaunchedEffect(pagerState) {
+            snapshotFlow { pagerState.settledPage }.collect { page ->
+                chrome[page].bottomBarVisible = true
             }
         }
-        fun connect(host: HostDto) {
+
+        fun goToTab(target: RootTab) {
+            val index = target.ordinal
+            mcp = false
+            usersScreen = false
+            terminalOpen = false
+            chrome[index].bottomBarVisible = true
+            activeChrome.bottomBarVisible = true
+            if (requestedTab == index || (pagerState.settledPage == index && !pagerState.isScrollInProgress)) return
+            requestedTab = index
+            scope.launch {
+                try {
+                    pagerState.animateScrollToPage(index, animationSpec = PagerNavigationSpringSpec)
+                } finally {
+                    if (requestedTab == index) requestedTab = null
+                }
+            }
+        }
+
+        fun openTerminalSession(sessionId: String?) {
+            mcp = false
+            usersScreen = false
+            hasTerminal = true
+            terminalOpen = true
+            workspace = WorkspaceRequest("terminal", sessionId, (workspace?.sequence ?: 0) + 1)
+        }
+
+        fun connectHost(host: HostDto) {
             if (opening != null) return
             opening = host.id
             scope.launch {
                 try {
-                    val session = client.connect(host.id)
+                    val sessionId = client.connect(host.id)
                     val id = settings.hostKey(host.id)
                     onChangeSettings { it.copy(recent = (listOf(id) + it.recent).distinct().take(20)) }
-                    if (authStatus?.authenticated == true) navigate(RootTab.Terminal, session)
+                    if (authStatus?.authenticated == true) {
+                        openTerminalSession(sessionId)
+                        refresh++
+                    }
                 } catch (e: Exception) {
                     if (e !is CancellationException) onShowMessage("连接失败：" + e.message)
-                } finally { opening = null }
+                } finally {
+                    opening = null
+                }
             }
         }
 
-        BackHandler(enabled = tab != RootTab.Hosts) {
+        fun openHostFiles(host: HostDto) {
+            fileHostId = host.id
+            val id = settings.hostKey(host.id)
+            onChangeSettings { it.copy(recent = (listOf(id) + it.recent).distinct().take(20)) }
+            goToTab(RootTab.Files)
+        }
+
+        val secondaryOpen = mcp || usersScreen
+        BackHandler(enabled = terminalOpen || secondaryOpen || pagerState.currentPage != 0) {
             when {
-                picking && (if (tab == RootTab.Files) fileHost != null || hasTerminal else hasTerminal) -> navigate(tab)
-                immersive -> navigate(RootTab.Terminal)
+                terminalOpen -> terminalOpen = false
                 mcp -> mcp = false
-                tab == RootTab.Files && hasTerminal -> navigate(RootTab.Terminal)
-                else -> navigate(RootTab.Hosts)
+                usersScreen -> usersScreen = false
+                else -> goToTab(RootTab.Hosts)
             }
         }
+
         val ime = WindowInsets.isImeVisible
         Row(Modifier.fillMaxSize().background(colors.background)) {
-            if (useRail && !immersive) DkNavigationRail(items = navItems, selectedIndex = tab.ordinal,
-                onSelect = { navigate(RootTab.entries[it]) })
+            if (useRail && !terminalOpen) {
+                DkNavigationRail(
+                    items = navItems,
+                    selectedIndex = requestedTab ?: pagerState.currentPage,
+                    onSelect = { goToTab(RootTab.entries[it]) },
+                )
+            }
             Box(Modifier.weight(1f).fillMaxSize()) {
-                workspace?.let { request -> workspaceSlot {
-                    TerminalWorkspacePane(client, dark, material, request, inWorkspace && !picking, !useRail && !ime && !immersive,
-                        onReturn = { navigate(RootTab.Hosts) },
-                        onMode = { mode ->
-                            if (mode == "empty") hasTerminal = false
-                            if (mode == "active") hasTerminal = true
-                            if ((tab == RootTab.Terminal || tab == RootTab.Files) && !chooseHost) {
-                                if (mode == "pick") chooseHost = true
-                                if (mode == "active") tab = RootTab.Terminal
-                                immersive = mode == "focus"
-                                if (mode == "files") tab = RootTab.Files
-                                if (mode == "terminal") tab = RootTab.Terminal
-                                if (mode == "empty" && tab == RootTab.Terminal) {
-                                    chooseHost = true
-                                }
-                            }
-                        })
-                } }
-                if (picking) WorkspaceHome(
-                    tab == RootTab.Files, hosts, sessions, settings, opening,
-                    onHosts = { navigate(RootTab.Hosts) },
-                    onHost = { if (tab == RootTab.Files) navigate(RootTab.Files, host = it.id) else connect(it) },
-                    onResume = { navigate(RootTab.Terminal, it) })
-                if (!inWorkspace) Box(Modifier.fillMaxSize()
-                    .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
-                    .background(colors.background)) {
-                    val chromeState = active.takeUnless { useRail }
-                    when {
-                        tab == RootTab.Hosts -> HostsTabScreen(
-                            client, hosts, sessions.filter { it.ownerType == "human" && !it.closed },
-                            settings, hostsList, chromeState, onRefresh = { refresh++ },
-                            onOpenTerminal = ::connect, opening = opening,
-                            onResume = { navigate(RootTab.Terminal, it) },
-                            onChangeSettings = onChangeSettings, onMessage = onShowMessage,
-                        )
-                        mcp -> McpTabScreen(client, mcpUrl, tokens, sessions.filter { it.ownerType == "ai" && !it.closed },
-                            audits, mcpList, chromeState, onRefresh = { refresh++ },
-                            onWatchInTerminal = { navigate(RootTab.Terminal, it) },
-                            onBack = { mcp = false }, onMessage = onShowMessage)
-                        else -> SettingsTabScreen(
-                            settings, authStatus, settingsList, chromeState,
-                            onChangeSettings = onChangeSettings,
-                            onOpenMcp = { mcp = true; active.bottomBarVisible = true },
-                            onToggleAutoUnlock = { enable ->
-                                scope.launch {
-                                    runCatching {
-                                        client.setAutoUnlock(enable)
-                                        onChangeSettings { it.copy(rememberDevice = enable) }
+                // 1. Main swipeable HorizontalPager wrapped in layerBackdrop for real-time liquid glass
+                if (!secondaryOpen) {
+                    HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = !terminalOpen,
+                        flingBehavior = PagerDefaults.flingBehavior(
+                            state = pagerState,
+                            snapAnimationSpec = PagerNavigationSpringSpec,
+                        ),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
+                            .background(colors.background),
+                        key = { RootTab.entries[it].name },
+                    ) { page ->
+                        val pageChrome = chrome[page].takeUnless { useRail }
+                        when (RootTab.entries[page]) {
+                            RootTab.Hosts -> HostsTabScreen(
+                                client = client,
+                                hosts = hosts,
+                                sessions = sessions.filter { it.ownerType == "human" && !it.closed },
+                                telemetry = telemetry,
+                                currentUser = authStatus?.user,
+                                settings = settings,
+                                listState = hostsList,
+                                chromeState = pageChrome,
+                                onRefresh = { refresh++; telemetryRefresh++ },
+                                onRetryHostTelemetry = ::probeSingleHost,
+                                onOpenTerminal = ::connectHost,
+                                onOpenFiles = ::openHostFiles,
+                                opening = opening,
+                                onResume = { openTerminalSession(it) },
+                                onChangeSettings = onChangeSettings,
+                                onMessage = onShowMessage,
+                            )
+
+                            RootTab.Terminal -> WorkspaceHome(
+                                hosts = hosts,
+                                sessions = sessions,
+                                settings = settings,
+                                opening = opening,
+                                hasActiveTerminal = hasTerminal,
+                                listState = terminalList,
+                                chromeState = pageChrome,
+                                onHosts = { goToTab(RootTab.Hosts) },
+                                onHost = ::connectHost,
+                                onResume = { openTerminalSession(it) },
+                                onCloseSession = { sid ->
+                                    scope.launch {
+                                        runCatching { client.closeSession(sid) }.onFailure { onShowMessage(it.message ?: "关闭失败") }
+                                        refresh++
+                                    }
+                                },
+                                onReopenTerminal = { terminalOpen = true },
+                            )
+
+                            RootTab.Files -> SftpFilesScreen(
+                                client = client,
+                                hosts = hosts,
+                                selectedHostId = fileHostId,
+                                isActiveTab = pagerState.currentPage == RootTab.Files.ordinal && !terminalOpen && !secondaryOpen,
+                                settings = settings,
+                                listState = filesList,
+                                chromeState = pageChrome,
+                                onSelectHost = { fileHostId = it },
+                                onGoHosts = { goToTab(RootTab.Hosts) },
+                                onMessage = onShowMessage,
+                            )
+
+                            RootTab.Settings -> SettingsTabScreen(
+                                client = client,
+                                settings = settings,
+                                status = authStatus,
+                                listState = settingsList,
+                                chromeState = pageChrome,
+                                onChangeSettings = onChangeSettings,
+                                onToggleAutoUnlock = { enable ->
+                                    scope.launch {
+                                        runCatching {
+                                            client.setAutoUnlock(enable)
+                                            onChangeSettings { it.copy(rememberDevice = enable) }
+                                            refreshStatus()
+                                        }.onFailure { onShowMessage(it.message ?: "设置失败") }
+                                    }
+                                },
+                                onExportBackup = onExportBackup,
+                                onImportBackup = onImportBackup,
+                                onLogout = {
+                                    scope.launch {
+                                        runCatching { client.logout() }.onFailure { onShowMessage(it.message ?: "退出失败") }
                                         refreshStatus()
-                                    }.onFailure { onShowMessage(it.message ?: "设置失败") }
-                                }
-                            },
-                            onExportBackup = onExportBackup, onImportBackup = onImportBackup,
-                            onLockVault = {
-                                scope.launch {
-                                    runCatching {
-                                        try {
-                                            if (settings.coreMode == CoreMode.Local) client.setAutoUnlock(false)
-                                        } finally {
-                                            client.lock()
-                                        }
-                                    }.onFailure { onShowMessage(it.message ?: "锁定失败") }
-                                    refreshStatus()
-                                }
-                            },
-                        )
+                                    }
+                                },
+                                onLockVault = {
+                                    scope.launch {
+                                        runCatching {
+                                            try {
+                                                if (settings.coreMode == CoreMode.Local) client.setAutoUnlock(false)
+                                            } finally {
+                                                client.lock()
+                                            }
+                                        }.onFailure { onShowMessage(it.message ?: "锁定失败") }
+                                        refreshStatus()
+                                    }
+                                },
+                                onOpenMcp = { mcp = true; activeChrome.bottomBarVisible = true },
+                                onOpenUsers = { usersScreen = true; activeChrome.bottomBarVisible = true },
+                                onMessage = onShowMessage,
+                            )
+                        }
                     }
-                }
-                if (!useRail && material && !ime && !immersive) {
-                    NavigationBar(modifier = Modifier.align(Alignment.BottomCenter), containerColor = colors.surfaceContainerHigh) {
-                        navItems.forEachIndexed { i, item ->
-                            val selected = i == tab.ordinal
-                            NavigationBarItem(selected = selected, onClick = { navigate(RootTab.entries[i]) },
-                                icon = { DkIcon(item.icon, tint = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant) },
-                                label = { DkText(item.label, style = DkTextStyle.Caption,
-                                    color = if (selected) colors.primary else colors.onSurfaceVariant) })
+                } else {
+                    Box(Modifier.fillMaxSize().background(colors.background)) {
+                        if (mcp) {
+                            McpTabScreen(
+                                client = client,
+                                mcpUrl = mcpUrl,
+                                tokens = tokens,
+                                aiSessions = sessions.filter { it.ownerType == "ai" && !it.closed },
+                                audits = audits,
+                                listState = mcpList,
+                                chromeState = null,
+                                onRefresh = { refresh++ },
+                                onWatchInTerminal = { openTerminalSession(it) },
+                                onBack = { mcp = false },
+                                onMessage = onShowMessage,
+                            )
+                        } else if (usersScreen) {
+                            UsersManageScreen(
+                                client = client,
+                                currentUser = authStatus?.user,
+                                users = users,
+                                onRefresh = { refresh++ },
+                                onBack = { usersScreen = false },
+                                onMessage = onShowMessage,
+                            )
                         }
                     }
                 }
-                if (!useRail && !material) CompositionLocalProvider(
-                    LocalDkBackdrop provides backdrop,
-                    LocalDkBottomBarVisible provides (active.bottomBarVisible && !ime && !immersive),
-                ) {
-                    DkBottomBar(
-                        items = navItems, selectedIndex = tab.ordinal,
-                        onSelect = { navigate(RootTab.entries[it]) }, glass = glass,
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                    )
+
+                // 2. Unified DesignKit Floating Bottom Bar (Material 3 & Miuix, hidden in full-screen terminal & secondary pages)
+                if (!useRail && !secondaryOpen && !terminalOpen) {
+                    CompositionLocalProvider(
+                        LocalDkBackdrop provides backdrop,
+                        LocalDkBottomBarVisible provides (activeChrome.bottomBarVisible && !ime),
+                    ) {
+                        PagerDock(
+                            pager = pagerState,
+                            requested = requestedTab,
+                            items = navItems,
+                            onSelect = { index -> goToTab(RootTab.entries[index]) },
+                            glass = glass,
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                        )
+                    }
+                }
+
+                // 3. Persistent Full-Screen Terminal WebView Overlay (bottom bar completely hidden)
+                workspace?.let { request ->
+                    workspaceSlot {
+                        TerminalWorkspacePane(
+                            client = client,
+                            darkTheme = dark,
+                            material = material,
+                            request = request,
+                            visible = terminalOpen,
+                            bottomPaddingActive = false,
+                            onReturn = { terminalOpen = false },
+                            onMode = { mode ->
+                                when (mode) {
+                                    "empty" -> {
+                                        hasTerminal = false
+                                        terminalOpen = false
+                                    }
+                                    "exit" -> {
+                                        terminalOpen = false
+                                    }
+                                    "pick" -> {
+                                        terminalOpen = false
+                                        goToTab(RootTab.Terminal)
+                                    }
+                                    "active", "terminal" -> {
+                                        hasTerminal = true
+                                    }
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun PagerDock(
+    pager: PagerState,
+    requested: Int?,
+    items: List<DkNavItem>,
+    onSelect: (Int) -> Unit,
+    glass: Boolean,
+    modifier: Modifier,
+) {
+    DkBottomBar(
+        items = items,
+        selectedIndex = requested ?: pager.currentPage,
+        pageOffset = requested?.toFloat() ?: (pager.currentPage + pager.currentPageOffsetFraction),
+        onSelect = onSelect,
+        glass = glass,
+        modifier = modifier,
+    )
 }

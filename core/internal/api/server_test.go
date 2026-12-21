@@ -134,3 +134,84 @@ func TestAPIAuthHostCRUDAndBackupFlow(t *testing.T) {
 		t.Fatalf("backup leaked plaintext password")
 	}
 }
+
+func TestAPIMultiUserIsolationAndRoles(t *testing.T) {
+	dir := t.TempDir()
+	v, err := vault.Open(filepath.Join(dir, "vault.db"), "")
+	if err != nil {
+		t.Fatalf("open vault: %v", err)
+	}
+	defer v.Close()
+
+	mgr := sshmgr.NewManager(v)
+	defer mgr.CloseAll()
+	sftpSvc := sftp.NewService(mgr)
+	mon := monitor.NewCollector(mgr)
+	mcpSrv := mcp.NewServer("test", v, mgr, sftpSvc, mon)
+	apiSrv := NewServer("test", v, mgr, sftpSvc, mon, mcpSrv, nil, 0)
+	h := apiSrv.Handler()
+
+	doReq := func(cookie *http.Cookie, method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Setup admin
+	rec := doReq(nil, http.MethodPost, "/api/auth/setup", `{"username":"admin","password":"AdminPass123!"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	adminCookie := rec.Result().Cookies()[0]
+
+	// Admin creates host & standard user bob
+	rec = doReq(adminCookie, http.MethodPost, "/api/hosts", `{"alias":"shared-name","address":"10.1.1.1","port":22,"username":"root","password":"p1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin create host failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var adminHost struct {
+		Host vault.HostPublic `json:"host"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &adminHost)
+
+	rec = doReq(adminCookie, http.MethodPost, "/api/users", `{"username":"bob","password":"BobPass123!","role":"user"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create bob failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Login as bob
+	rec = doReq(nil, http.MethodPost, "/api/auth/login", `{"username":"bob","password":"BobPass123!"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bob login failed: %d %s", rec.Code, rec.Body.String())
+	}
+	bobCookie := rec.Result().Cookies()[0]
+
+	// Bob must see 0 hosts initially and cannot access admin's host ID or admin routes.
+	rec = doReq(bobCookie, http.MethodGet, "/api/hosts", "")
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "shared-name") {
+		t.Fatalf("bob leaked admin hosts: %s", rec.Body.String())
+	}
+	if r := doReq(bobCookie, http.MethodDelete, "/api/hosts/"+adminHost.Host.ID, ""); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting admin host as bob, got %d", r.Code)
+	}
+	if r := doReq(bobCookie, http.MethodGet, "/api/monitor/"+adminHost.Host.ID, ""); r.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 monitoring admin host as bob, got %d", r.Code)
+	}
+	if r := doReq(bobCookie, http.MethodGet, "/api/users", ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 listing users as non-admin, got %d", r.Code)
+	}
+	if r := doReq(bobCookie, http.MethodPost, "/api/auth/lock", ""); r.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 locking vault as non-admin, got %d", r.Code)
+	}
+
+	// Bob creates his own host with the same alias "shared-name".
+	rec = doReq(bobCookie, http.MethodPost, "/api/hosts", `{"alias":"shared-name","address":"10.2.2.2","port":22,"username":"bob","password":"p2"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bob create same-alias host failed: %d %s", rec.Code, rec.Body.String())
+	}
+}

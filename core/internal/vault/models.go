@@ -1,15 +1,40 @@
 package vault
 
+const (
+	DefaultAdminUserID = "admin"
+	RoleAdmin          = "admin"
+	RoleUser           = "user"
+)
+
+// UserInfo is the public view of a cc-ssh user account (secrets omitted).
+type UserInfo struct {
+	ID         string `json:"id"`
+	Username   string `json:"username"`
+	Role       string `json:"role"` // "admin" | "user"
+	CreatedAt  int64  `json:"created_at"`
+	HostCount  int    `json:"host_count,omitempty"`
+	TokenCount int    `json:"token_count,omitempty"`
+}
+
+// CreateUserRequest defines parameters for creating a new isolated user account.
+type CreateUserRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Role     string `json:"role"` // "admin" | "user"
+}
+
 // VaultStatus describes the current lock/initialization state of the vault.
 type VaultStatus struct {
 	Initialized       bool `json:"initialized"`
 	Unlocked          bool `json:"unlocked"`
 	AutoUnlockEnabled bool `json:"auto_unlock_enabled"`
+	MultiUser         bool `json:"multi_user"`
 }
 
 // Host represents a fully decrypted SSH host entry (internal use only).
 type Host struct {
 	ID           string   `json:"id"`
+	UserID       string   `json:"user_id"`
 	Alias        string   `json:"alias"`
 	Group        string   `json:"group"`
 	Tags         []string `json:"tags"`
@@ -109,6 +134,7 @@ type hostSecrets struct {
 // Snippet represents a reusable command snippet in the SSH client.
 type Snippet struct {
 	ID          string `json:"id"`
+	UserID      string `json:"user_id,omitempty"`
 	Name        string `json:"name"`
 	Category    string `json:"category"`
 	Command     string `json:"command"`
@@ -120,6 +146,7 @@ type Snippet struct {
 // MCPToken represents an agent-scoped Bearer Token.
 type MCPToken struct {
 	ID             string   `json:"id"`
+	UserID         string   `json:"user_id,omitempty"`
 	Name           string   `json:"name"`
 	TokenPrefix    string   `json:"token_prefix"`
 	AllowedAliases []string `json:"allowed_aliases"` // empty = all AI-enabled hosts (unless AllowedTags set)
@@ -143,6 +170,7 @@ type CreateTokenRequest struct {
 // AuditEntry logs human and AI MCP actions.
 type AuditEntry struct {
 	ID            int64  `json:"id"`
+	UserID        string `json:"user_id,omitempty"`
 	Timestamp     int64  `json:"timestamp"`
 	ActorType     string `json:"actor_type"` // "mcp" | "human"
 	ActorID       string `json:"actor_id"`

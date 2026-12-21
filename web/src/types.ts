@@ -1,9 +1,37 @@
+export interface UserInfo {
+  id: string;
+  username: string;
+  role: 'admin' | 'user';
+  created_at?: number;
+  host_count?: number;
+  token_count?: number;
+}
+
 export interface AuthStatus {
   initialized: boolean;
   unlocked: boolean;
   auto_unlock_enabled: boolean;
+  multi_user?: boolean;
   authenticated: boolean;
+  user?: UserInfo;
   version: string;
+}
+
+export interface AndroidPalette {
+  bg: string;
+  surface: string;
+  surfaceContainer: string;
+  surfaceHigh: string;
+  onSurface: string;
+  onSurfaceVariant: string;
+  primary: string;
+  onPrimary: string;
+  primaryContainer: string;
+  onPrimaryContainer: string;
+  secondaryContainer: string;
+  onSecondaryContainer: string;
+  outline: string;
+  error: string;
 }
 
 export interface HostPublic {

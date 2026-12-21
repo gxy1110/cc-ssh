@@ -3,10 +3,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
-import { SearchAddon } from '@xterm/addon-search';
-import { Bot, Hand, Undo2, Square, Search, Keyboard, X } from 'lucide-react';
+import { Bot, Hand, Undo2, Square, Keyboard, Copy, Check, ClipboardPaste, X } from 'lucide-react';
 import { api, wsUrl } from '../api';
-import type { SessionInfo } from '../types';
+import { copyToClipboard, readFromClipboard } from '../utils/clipboard';
+import type { AndroidPalette, SessionInfo } from '../types';
 
 export interface TerminalCommandBus {
   send: (text: string) => boolean;
@@ -16,6 +16,7 @@ export interface TerminalCommandBus {
 interface Props {
   session: SessionInfo;
   dark: boolean;
+  palette?: AndroidPalette | null;
   active: boolean;
   visible: boolean;
   touch: boolean;
@@ -27,11 +28,37 @@ interface Props {
   registerBus?: (sessionId: string, bus: TerminalCommandBus | null) => void;
 }
 
+function hexAlpha(hex: string | undefined, alpha: number, fallback: string): string {
+  if (!hex) return fallback;
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return fallback;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if ([r, g, b].some(Number.isNaN)) return fallback;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function buildTerminalTheme(dark: boolean, palette?: AndroidPalette | null) {
+  const base = dark ? DARK_THEME : LIGHT_THEME;
+  if (!palette) return base;
+  return {
+    ...base,
+    background: dark ? palette.bg : palette.surface,
+    foreground: palette.onSurface,
+    cursor: palette.primary,
+    cursorAccent: palette.onPrimary,
+    selectionBackground: hexAlpha(palette.primary, dark ? 0.42 : 0.32, base.selectionBackground),
+    selectionForeground: palette.onSurface,
+  };
+}
+
 const DARK_THEME = {
   background: '#090d16',
   foreground: '#e2e8f0',
   cursor: '#38bdf8',
-  selectionBackground: 'rgba(56, 189, 248, 0.28)',
+  selectionBackground: 'rgba(56, 189, 248, 0.38)',
+  selectionForeground: '#ffffff',
   black: '#1e293b',
   red: '#f87171',
   green: '#34d399',
@@ -54,7 +81,8 @@ const LIGHT_THEME = {
   background: '#ffffff',
   foreground: '#0f172a',
   cursor: '#0284c7',
-  selectionBackground: 'rgba(2, 132, 199, 0.2)',
+  selectionBackground: 'rgba(2, 132, 199, 0.32)',
+  selectionForeground: '#0f172a',
   black: '#0f172a',
   red: '#dc2626',
   green: '#059669',
@@ -95,6 +123,7 @@ export const QUICK_KEYS = [
 export const TerminalPane: React.FC<Props> = ({
   session,
   dark,
+  palette,
   active,
   visible,
   touch,
@@ -107,16 +136,17 @@ export const TerminalPane: React.FC<Props> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
-  const searchRef = useRef<SearchAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const selectPreRef = useRef<HTMLPreElement>(null);
 
   const [reconnect, setReconnect] = useState(0);
   const [meta, setMeta] = useState<SessionInfo>(session);
   const [connected, setConnected] = useState(false);
-  const [showSearch, setShowSearch] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectText, setSelectText] = useState('');
+  const [hasSelection, setHasSelection] = useState(false);
+  const [copiedNotice, setCopiedNotice] = useState(false);
   const [showQuickKeys, setShowQuickKeys] = useState(touch && localStorage.getItem('ssh-show-keys') !== 'hide');
-  const [expandedKeys, setExpandedKeys] = useState(false);
   useEffect(() => {
     setShowQuickKeys(touch && localStorage.getItem('ssh-show-keys') !== 'hide');
   }, [touch]);
@@ -126,6 +156,10 @@ export const TerminalPane: React.FC<Props> = ({
   const writable = useRef(false);
   const showing = useRef(false);
   const fitNow = useRef<() => void>(() => {});
+  const paletteRef = useRef(palette);
+  paletteRef.current = palette;
+  const darkRef = useRef(dark);
+  darkRef.current = dark;
   writable.current = !isWatchOnly && !meta.closed;
   showing.current = visible;
 
@@ -135,9 +169,66 @@ export const TerminalPane: React.FC<Props> = ({
 
   useEffect(() => {
     if (termRef.current) {
-      termRef.current.options.theme = dark ? DARK_THEME : LIGHT_THEME;
+      termRef.current.options.theme = buildTerminalTheme(dark, palette);
     }
-  }, [dark]);
+  }, [dark, palette]);
+
+  const flashCopied = () => {
+    setCopiedNotice(true);
+    window.setTimeout(() => setCopiedNotice(false), 1500);
+  };
+
+  const extractBufferText = () => {
+    const term = termRef.current;
+    if (!term) return '';
+    const buf = term.buffer.active;
+    const total = buf.length;
+    const start = Math.max(0, total - 300);
+    const lines: string[] = [];
+    for (let i = start; i < total; i++) {
+      const line = buf.getLine(i);
+      if (!line) continue;
+      const text = line.translateToString(true);
+      if (line.isWrapped && lines.length > 0) {
+        lines[lines.length - 1] += text;
+      } else {
+        lines.push(text);
+      }
+    }
+    while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    return lines.join('\n');
+  };
+
+  const openSelectMode = () => {
+    setSelectText(extractBufferText());
+    setSelectMode(true);
+    requestAnimationFrame(() => {
+      if (selectPreRef.current) {
+        selectPreRef.current.scrollTop = selectPreRef.current.scrollHeight;
+      }
+    });
+  };
+
+  const copyCurrentSelection = async () => {
+    let text = '';
+    if (selectMode) {
+      text = window.getSelection()?.toString() || selectText;
+    } else if (termRef.current?.hasSelection()) {
+      text = termRef.current.getSelection();
+    } else {
+      text = window.getSelection()?.toString() || '';
+    }
+    if (!text) return;
+    if (await copyToClipboard(text)) {
+      flashCopied();
+      if (!selectMode) termRef.current?.clearSelection();
+    }
+  };
+
+  const handlePaste = async () => {
+    const text = await readFromClipboard();
+    if (text) sendInput(text);
+  };
 
   useEffect(() => {
     if (termRef.current) termRef.current.options.fontSize = fontSize;
@@ -157,19 +248,19 @@ export const TerminalPane: React.FC<Props> = ({
       fontSize,
       lineHeight: 1.25,
       fontFamily: "'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-      theme: dark ? DARK_THEME : LIGHT_THEME,
+      theme: buildTerminalTheme(darkRef.current, paletteRef.current),
       scrollback: 5000,
     });
     const fitAddon = new FitAddon();
     const webLinks = new WebLinksAddon();
-    const searchAddon = new SearchAddon();
     term.loadAddon(fitAddon);
     term.loadAddon(webLinks);
-    term.loadAddon(searchAddon);
     term.open(containerRef.current);
 
     termRef.current = term;
-    searchRef.current = searchAddon;
+    const selDisp = term.onSelectionChange(() => {
+      setHasSelection(term.hasSelection());
+    });
 
     let disposed = false;
     let ended = session.closed;
@@ -259,10 +350,10 @@ export const TerminalPane: React.FC<Props> = ({
       registerBus?.(session.id, null);
       ro.disconnect();
       dataDisp.dispose();
+      selDisp.dispose();
       wsRef.current?.close();
       term.dispose();
       termRef.current = null;
-      searchRef.current = null;
       wsRef.current = null;
     };
   }, [session.id, reconnect]);
@@ -317,11 +408,14 @@ export const TerminalPane: React.FC<Props> = ({
         title={connected && !meta.closed ? '已连接' : '断开 · 点击重连'}
       />
       <button
-        onClick={() => setShowSearch((v) => !v)}
-        title="终端搜索"
-        className="p-1 rounded bg-slate-200/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-sky-500 cursor-pointer"
+        onClick={() => (selectMode ? setSelectMode(false) : openSelectMode())}
+        title={selectMode ? '退出文本选择' : '选择并复制终端文本'}
+        aria-pressed={selectMode}
+        className={`p-1 rounded bg-slate-200/80 dark:bg-slate-800/80 hover:text-sky-500 cursor-pointer ${
+          selectMode ? 'text-sky-500' : 'text-slate-600 dark:text-slate-300'
+        }`}
       >
-        <Search className="w-3.5 h-3.5" />
+        {copiedNotice ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
       </button>
       <button
         onClick={() => {
@@ -329,6 +423,7 @@ export const TerminalPane: React.FC<Props> = ({
           setShowQuickKeys(!showQuickKeys);
         }}
         title="触控快捷按键栏"
+        aria-pressed={showQuickKeys}
         className={`p-1 rounded bg-slate-200/80 dark:bg-slate-800/80 hover:text-sky-500 cursor-pointer ${
           showQuickKeys ? 'text-sky-500' : 'text-slate-600 dark:text-slate-300'
         }`}
@@ -340,7 +435,10 @@ export const TerminalPane: React.FC<Props> = ({
   const keys = shortcuts.flatMap((label) => QUICK_KEYS.filter((k) => k.label === label));
 
   return (
-    <div className="h-full w-full flex flex-col min-h-0 bg-white dark:bg-[#090d16] relative">
+    <div
+      className="terminal-surface h-full w-full flex flex-col min-h-0 bg-white dark:bg-[#090d16] relative"
+      style={palette ? { backgroundColor: dark ? palette.bg : palette.surface } : undefined}
+    >
       {/* AI Live Watch / Takeover Bar */}
       {isAI && (
         <div
@@ -389,76 +487,86 @@ export const TerminalPane: React.FC<Props> = ({
       )}
 
       {touch ? active && visible && tools && createPortal(toolbar, tools) : toolbar}
-      {/* Inline Search Bar */}
-      {showSearch && (
-        <div className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs">
-          <input
-            autoFocus
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              if (e.target.value) searchRef.current?.findNext(e.target.value);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                if (e.shiftKey) searchRef.current?.findPrevious(searchQuery);
-                else searchRef.current?.findNext(searchQuery);
-              } else if (e.key === 'Escape') {
-                setShowSearch(false);
-              }
-            }}
-            placeholder="搜索终端缓冲内容（Enter 下一个 / Shift+Enter 上一个）"
-            className="min-w-0 flex-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-slate-900 dark:text-white focus:outline-none focus:border-sky-500"
-          />
-          <button
-            onClick={() => searchRef.current?.findPrevious(searchQuery)}
-            className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer"
-          >
-            上一个
-          </button>
-          <button
-            onClick={() => searchRef.current?.findNext(searchQuery)}
-            className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 cursor-pointer"
-          >
-            下一个
-          </button>
-          <button
-            onClick={() => setShowSearch(false)}
-            className="p-1 text-slate-400 hover:text-slate-200 cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+
+      {/* Floating Copy Pill when text is selected in xterm */}
+      {!selectMode && hasSelection && (
+        <button
+          onPointerDown={(e) => e.preventDefault()}
+          onClick={() => void copyCurrentSelection()}
+          className="terminal-copy-pill absolute right-3 bottom-12 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-sky-600 text-white text-xs font-medium shadow-lg cursor-pointer"
+        >
+          <Copy className="w-3.5 h-3.5" /> 复制选中
+        </button>
       )}
 
       {/* xterm Container */}
       <div ref={containerRef} className="flex-1 min-h-0 w-full overflow-hidden" />
 
-      {/* Mobile / Touch Quick Keys Bar */}
-      {showQuickKeys && !isWatchOnly && (
-        <div className="terminal-keys flex items-center gap-1 px-2 py-1.5 overflow-x-auto border-t border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 shrink-0">
-          {(touch ? (expandedKeys ? keys : keys.slice(0, 5)) : QUICK_KEYS).map((k) => (
+      {/* Touch-friendly Native Text Selection & Copy Overlay */}
+      {selectMode && (
+        <div className="terminal-select-overlay absolute inset-0 z-30 flex flex-col">
+          <div className="terminal-select-bar flex items-center justify-between gap-2 px-3 py-2 border-b text-xs shrink-0">
+            <span className="font-medium truncate">长按拖动选择终端文字</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={() => void copyCurrentSelection()}
+                className="terminal-select-primary inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-medium cursor-pointer"
+              >
+                {copiedNotice ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedNotice ? '已复制' : '复制选中'}
+              </button>
+              <button
+                onClick={() => {
+                  void copyToClipboard(selectText).then((ok) => {
+                    if (ok) flashCopied();
+                  });
+                }}
+                className="terminal-select-secondary px-2.5 py-1 rounded-full cursor-pointer"
+              >
+                全部复制
+              </button>
+              <button
+                onClick={() => setSelectMode(false)}
+                aria-label="关闭文本选择"
+                className="p-1 rounded-full cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+          <pre
+            ref={selectPreRef}
+            style={{ fontSize: `${fontSize}px` }}
+            className="terminal-select-body flex-1 min-h-0 overflow-auto p-3 m-0 font-mono leading-relaxed whitespace-pre-wrap break-all select-text"
+          >
+            {selectText || '(当前终端缓冲为空)'}
+          </pre>
+        </div>
+      )}
+
+      {/* Mobile / Touch Horizontally Scrollable Quick Keys Bar */}
+      {showQuickKeys && !isWatchOnly && !selectMode && (
+        <div className="terminal-keys flex flex-nowrap items-center gap-1 px-2 py-1 overflow-x-auto border-t border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 shrink-0">
+          {(touch ? keys : QUICK_KEYS).map((k) => (
             <button
               key={k.label}
               disabled={!connected || meta.closed}
               onPointerDown={(e) => e.preventDefault()}
               onClick={() => sendInput(k.seq)}
-              className="px-2.5 py-1 rounded bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-200 hover:border-sky-500 shrink-0 cursor-pointer"
+              className="px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-200 hover:border-sky-500 shrink-0 cursor-pointer"
             >
               {k.label}
             </button>
           ))}
-          {touch && keys.length > 5 && (
-            <button
-              className="text-sky-600"
-              aria-label="展开快捷键"
-              aria-expanded={expandedKeys}
-              onPointerDown={(e) => e.preventDefault()}
-              onClick={() => setExpandedKeys((v) => !v)}
-            >
-              {expandedKeys ? '收起' : '•••'}
-            </button>
-          )}
+          <button
+            disabled={!connected || meta.closed}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => void handlePaste()}
+            title="粘贴剪贴板内容到终端"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-200 hover:border-sky-500 shrink-0 cursor-pointer"
+          >
+            <ClipboardPaste className="w-3 h-3" /> 粘贴
+          </button>
         </div>
       )}
     </div>
