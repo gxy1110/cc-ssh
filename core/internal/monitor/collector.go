@@ -110,7 +110,13 @@ cat /proc/net/dev 2>/dev/null || true
 echo "===DF==="
 df -kP 2>/dev/null || df -k 2>/dev/null || true
 echo "===PS==="
-ps -eo pid,user,%cpu,%mem,args --sort=-%cpu 2>/dev/null | head -n 9 || ps w 2>/dev/null | head -n 9 || true
+if ps -eo pid,user,%cpu,%mem,args --sort=-%cpu >/dev/null 2>&1; then
+  echo "PS_FMT=GNU"
+  ps -eo pid,user,%cpu,%mem,args --sort=-%cpu | head -n 9
+else
+  echo "PS_FMT=BUSYBOX"
+  (ps w 2>/dev/null || ps 2>/dev/null) | grep -v '\[.*\]$' | head -n 12
+fi
 echo "===CPU2==="
 head -n1 /proc/stat 2>/dev/null || true
 `
@@ -133,6 +139,69 @@ func (c *Collector) Collect(ctx context.Context, hostID, hostAlias string) (*Ser
 	c.mu.Unlock()
 
 	return metrics, nil
+}
+
+func isVirtualNetIface(iface string) bool {
+	if iface == "" || iface == "lo" {
+		return true
+	}
+	virtualPrefixes := []string{
+		"veth", "br-", "docker", "virbr", "cni", "flannel", "cali", "kube",
+		"dummy", "gre", "gretap", "ip6gre", "ip6tnl", "sit", "siit", "teql",
+		"tunl", "erspan", "ifb", "podman", "lxc",
+	}
+	for _, p := range virtualPrefixes {
+		if strings.HasPrefix(iface, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTunnelNetIface(iface string) bool {
+	for _, p := range []string{"tun", "utun", "wg", "tailscale", "zt"} {
+		if strings.HasPrefix(iface, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFilteredDisk(fs, mount string) bool {
+	if mount == "" {
+		return true
+	}
+	// Always keep root mount even when backed by overlayfs:/overlay on OpenWrt/iStoreOS.
+	if mount == "/" {
+		return false
+	}
+	// Drop Docker/container overlay mounts and kernel pseudo-filesystems.
+	if fs == "overlay" || fs == "efivars" || fs == "none" || fs == "udev" || fs == "devtmpfs" || fs == "squashfs" || fs == "shm" {
+		return true
+	}
+	if strings.HasPrefix(fs, "tmpfs") || strings.HasPrefix(fs, "cgroup") {
+		return true
+	}
+	skipMountSubstrings := []string{
+		"/docker/rootfs/",
+		"/docker/overlay2/",
+		"/var/lib/docker/",
+		"/opt/docker",
+		"/containerd/",
+		"/sys/firmware/",
+		"/proc/",
+		"/run/",
+		"/dev/",
+	}
+	for _, sub := range skipMountSubstrings {
+		if strings.Contains(mount, sub) {
+			return true
+		}
+	}
+	if mount == "/rom" || mount == "/overlay" {
+		return true
+	}
+	return false
 }
 
 func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, hasPrev bool) (*ServerMetrics, hostSnapshot) {
@@ -228,17 +297,20 @@ func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, h
 		m.SwapUsedKB = m.SwapTotalKB - memMap["SwapFree"]
 	}
 
-	// NET
+	// NET (filter out Docker/virtual bridges to prevent double counting)
 	curNet := make(map[string][2]uint64)
 	dt := now.Sub(prev.at).Seconds()
 	useNetDelta := hasPrev && dt > 0.1 && dt <= 60
+	var physRx, physTx, fallbackRx, fallbackTx float64
+	hasPhys := false
+
 	for _, line := range strings.Split(sections["NET"], "\n") {
 		colon := strings.Index(line, ":")
 		if colon <= 0 {
 			continue
 		}
 		iface := strings.TrimSpace(line[:colon])
-		if iface == "" || iface == "lo" {
+		if isVirtualNetIface(iface) {
 			continue
 		}
 		fields := strings.Fields(line[colon+1:])
@@ -264,15 +336,28 @@ func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, h
 				}
 			}
 		}
-		m.NetRxBps += nm.RxBps
-		m.NetTxBps += nm.TxBps
+		if !isTunnelNetIface(iface) {
+			hasPhys = true
+			physRx += nm.RxBps
+			physTx += nm.TxBps
+		} else {
+			fallbackRx += nm.RxBps
+			fallbackTx += nm.TxBps
+		}
 		m.NetInterfaces = append(m.NetInterfaces, nm)
+	}
+	if hasPhys {
+		m.NetRxBps = physRx
+		m.NetTxBps = physTx
+	} else {
+		m.NetRxBps = fallbackRx
+		m.NetTxBps = fallbackTx
 	}
 	sort.Slice(m.NetInterfaces, func(i, j int) bool {
 		return m.NetInterfaces[i].Interface < m.NetInterfaces[j].Interface
 	})
 
-	// DF
+	// DF (filter Docker overlay layers & pseudo-filesystems)
 	seenMount := make(map[string]bool)
 	for i, line := range strings.Split(sections["DF"], "\n") {
 		if i == 0 {
@@ -284,10 +369,7 @@ func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, h
 		}
 		fs := fields[0]
 		mount := fields[5]
-		if strings.HasPrefix(fs, "tmpfs") || strings.HasPrefix(fs, "devtmpfs") || strings.HasPrefix(fs, "udev") || fs == "none" {
-			continue
-		}
-		if seenMount[mount] {
+		if isFilteredDisk(fs, mount) || seenMount[mount] {
 			continue
 		}
 		seenMount[mount] = true
@@ -307,19 +389,59 @@ func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, h
 			Percent:    pct,
 		})
 	}
+	sort.Slice(m.Disks, func(i, j int) bool {
+		if m.Disks[i].Mount == "/" {
+			return true
+		}
+		if m.Disks[j].Mount == "/" {
+			return false
+		}
+		return m.Disks[i].Mount < m.Disks[j].Mount
+	})
 
-	// PS
-	for i, line := range strings.Split(sections["PS"], "\n") {
-		line = strings.TrimSpace(line)
-		if i == 0 || line == "" {
+	// PS (supports both GNU ps and BusyBox/OpenWrt ps w)
+	psFmt := "GNU"
+	psLines := strings.Split(sections["PS"], "\n")
+	headerSkipped := false
+	for _, rawLine := range psLines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if line == "PS_FMT=GNU" {
+			psFmt = "GNU"
+			continue
+		}
+		if line == "PS_FMT=BUSYBOX" {
+			psFmt = "BUSYBOX"
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) >= 5 {
-			cmd := strings.Join(fields[4:], " ")
-			if len(cmd) > 96 {
-				cmd = cmd[:96] + "..."
-			}
+		if !headerSkipped && len(fields) > 0 && strings.EqualFold(fields[0], "PID") {
+			headerSkipped = true
+			continue
+		}
+		if len(fields) < 5 {
+			continue
+		}
+		cmd := strings.Join(fields[4:], " ")
+		if strings.HasPrefix(cmd, "[") && strings.HasSuffix(cmd, "]") {
+			continue
+		}
+		if len(cmd) > 96 {
+			cmd = cmd[:96] + "..."
+		}
+		if psFmt == "BUSYBOX" {
+			// BusyBox ps w format: PID USER VSZ STAT COMMAND...
+			vszLabel := formatBusyBoxVSZ(fields[2])
+			m.TopProcesses = append(m.TopProcesses, ProcessMetric{
+				PID:     fields[0],
+				User:    fields[1],
+				CPU:     fields[3], // STAT (e.g. S, R)
+				Mem:     vszLabel,
+				Command: cmd,
+			})
+		} else {
 			m.TopProcesses = append(m.TopProcesses, ProcessMetric{
 				PID:     fields[0],
 				User:    fields[1],
@@ -327,6 +449,9 @@ func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, h
 				Mem:     fields[3],
 				Command: cmd,
 			})
+		}
+		if len(m.TopProcesses) >= 8 {
+			break
 		}
 	}
 
@@ -339,6 +464,21 @@ func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, h
 		cpu: finalCPU,
 		net: curNet,
 	}
+}
+
+func formatBusyBoxVSZ(raw string) string {
+	// BusyBox VSZ may be numeric KB (e.g. "45120") or already suffixed (e.g. "45m").
+	kb, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return raw
+	}
+	if kb >= 1024*1024 {
+		return strconv.FormatFloat(float64(kb)/(1024*1024), 'f', 1, 64) + "G"
+	}
+	if kb >= 1024 {
+		return strconv.FormatUint(kb/1024, 10) + "M"
+	}
+	return raw + "K"
 }
 
 func splitSections(raw string) map[string]string {

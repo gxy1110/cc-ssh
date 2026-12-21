@@ -35,14 +35,12 @@ export const MonitorSidebar: React.FC<Props> = ({ hostId, hostAlias }) => {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    setMetrics(null);
+    setCpuHistory([]);
+    setError('');
     if (!hostId) {
-      setMetrics(null);
-      setCpuHistory([]);
-      setError('');
       return;
     }
-    setError('');
-    setCpuHistory([]);
 
     const ws = new WebSocket(wsUrl(`/api/ws/monitor/${encodeURIComponent(hostId)}`));
     ws.onmessage = (ev) => {
@@ -209,7 +207,9 @@ export const MonitorSidebar: React.FC<Props> = ({ hostId, hostAlias }) => {
                     <span className="truncate" title={p.command}>
                       {p.command}
                     </span>
-                    <span className="shrink-0 text-sky-500">{p.cpu}%</span>
+                    <span className="shrink-0 text-sky-500">
+                      {/^\d+(\.\d+)?$/.test(p.cpu) ? `${p.cpu}%` : p.mem}
+                    </span>
                   </div>
                 ))}
               </div>

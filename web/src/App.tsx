@@ -47,7 +47,7 @@ function readStoredNumber(key: string, fallback: number, min: number, max: numbe
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
-  const [dark, setDark] = useState(() => localStorage.getItem('cc-ssh-theme') !== 'light');
+  const [dark, setDark] = useState(() => localStorage.getItem('cc-ssh-theme') === 'dark');
 
   const [hosts, setHosts] = useState<HostPublic[]>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -307,14 +307,21 @@ export default function App() {
 
   if (!authStatus) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-slate-950 text-slate-400 text-sm">
+      <div className="h-screen w-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-slate-500 dark:text-slate-400 text-sm">
         正在连接 cc-ssh 核心服务...
       </div>
     );
   }
 
   if (!authStatus.authenticated) {
-    return <LockScreen status={authStatus} onAuthenticated={() => void refreshAuth()} />;
+    return (
+      <LockScreen
+        status={authStatus}
+        dark={dark}
+        onToggleDark={() => setDark((d) => !d)}
+        onAuthenticated={() => void refreshAuth()}
+      />
+    );
   }
 
   const isSplitActive = visibleSplitTabs.length > 1;

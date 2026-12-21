@@ -74,37 +74,49 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
   const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const reqSeqRef = useRef(0);
+  const hostLastPathRef = useRef<Map<string, string>>(new Map());
 
   const imageEntries = useMemo(() => entries.filter(isImageEntry), [entries]);
 
   const loadDir = async (targetHostId: string, dirPath: string) => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
     setError('');
     try {
       const res = await api.sftpList(targetHostId, dirPath);
+      if (seq !== reqSeqRef.current) return; // Ignore stale response after rapid tab switch
+      hostLastPathRef.current.set(targetHostId, res.path);
       setCurPath(res.path);
       setPathInput(res.path);
       setEntries(res.entries);
       setSelectedPaths(new Set());
       setLastClickedIdx(null);
     } catch (err) {
+      if (seq !== reqSeqRef.current) return;
       setError(err instanceof Error ? err.message : '加载目录失败');
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
+    // Immediately clear previous host's directory listing so switching tabs never shows stale files.
+    reqSeqRef.current++;
+    setEntries([]);
+    setSelectedPaths(new Set());
+    setLastClickedIdx(null);
+    setError('');
     if (!hostId) {
-      setEntries([]);
-      setSelectedPaths(new Set());
-      setLastClickedIdx(null);
       setCurPath('');
       setPathInput('');
-      setError('');
+      setLoading(false);
       return;
     }
-    void loadDir(hostId, '');
+    const remembered = hostLastPathRef.current.get(hostId) ?? '';
+    setCurPath(remembered);
+    setPathInput(remembered);
+    void loadDir(hostId, remembered);
   }, [hostId]);
 
   if (!hostId) {
@@ -336,6 +348,11 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
     >
       {/* Toolbar */}
       <div className="flex items-center gap-1.5 px-2.5 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 shrink-0">
+        {hostAlias && (
+          <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400 font-mono text-[11px] font-semibold shrink-0">
+            {hostAlias}
+          </span>
+        )}
         <button
           onClick={() => void loadDir(hostId, '')}
           title="主目录"
