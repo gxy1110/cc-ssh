@@ -5,10 +5,10 @@
 * **零明文暴露**：不在提示词输入框或明文配置文件中放置任何服务器 IP、端口、账号、密码或私钥。所有连接信息存入本地 **AES-256-GCM + Argon2id** 加密库。
 * **严格别名隔离**：AI 智能体通过 MCP 仅可见脱敏后的主机别名（如 `istoreos-home`）、分组、标签与备注，命令回显中的已知密码/私钥自动脱敏为 `[REDACTED]`。
 * **主力级 SSH 客户端**：多级跳板机（ProxyJump）、SOCKS5/HTTP 代理、断线自动重连、多标签分屏终端、一体化 SFTP + CodeMirror 6 在线编辑器、FinalShell 风格实时系统监控侧栏、命令片段与广播输入、AI 活跃会话实时围观与人工一键接管。
-* **多平台路线**：
-  * **Phase 1（当前）**：Go 统一核心 + 完整 WebUI + Linux / iStoreOS（多架构静态单二进制 + `pm2` + GHCR 多架构 Docker 镜像）+ MCP（Streamable HTTP & `stdio`/`bridge`）
-  * **Phase 2**：Windows Wails 桌面端（复用 WebUI + Windows 凭证管理器自动解锁 + 系统托盘）
-  * **Phase 3**：Android 客户端（Kotlin Jetpack Compose + `android-designkit` + `gomobile` 复用 Go 核心 + Android Keystore 指纹解锁）
+* **多平台覆盖（已全部实现并通过 GitHub Actions 自动构建）**：
+  * **Linux / iStoreOS**：Go 静态单二进制（内嵌完整 WebUI + `pm2` 托管）与多架构 Docker 镜像（`ghcr.io/gxy1110/cc-ssh:latest`）
+  * **Windows 桌面端**：Wails v2 原生轻量客户端（复用 WebUI + Windows DPAPI 密钥保护 + 系统托盘常驻 MCP + 附带 `cc-ssh-cli.exe`）
+  * **Android 客户端**：Kotlin Jetpack Compose（完整接入 [`gxy1110/designkit`](https://github.com/gxy1110/designkit) 双主题与液态玻璃底栏 + `gomobile` 内嵌 Go Core + Android Keystore 硬件加密 + 本机/局域网网关双模式）
 
 ---
 

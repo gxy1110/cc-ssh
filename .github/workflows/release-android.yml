@@ -1,0 +1,95 @@
+name: Release Android App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version label (e.g. v0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK (gomobile + DesignKit Compose)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build WebUI and embed into core
+        working-directory: web
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm run build
+          mkdir -p ../core/webembed/dist
+          cp -r dist/* ../core/webembed/dist/
+
+      - name: Install Android SDK 37.2, build-tools 37.0.0, and NDK
+        shell: bash
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;37.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Build Go Core Android AAR via gomobile (arm64 + x86_64)
+        working-directory: core
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile init
+          go get golang.org/x/mobile/bind
+          go mod tidy
+          mkdir -p ../android/app/libs
+          gomobile bind -v -target=android/arm64,android/amd64 -androidapi 24 -o ../android/app/libs/ccsshcore.aar ./pkg/mobile
+          ls -lh ../android/app/libs/ccsshcore.aar
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-disabled: true
+
+      - name: Assemble Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          mkdir -p ../release
+          cp app/build/outputs/apk/debug/app-debug.apk ../release/cc-ssh-android-arm64-x86_64.apk
+          ls -lh ../release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-apk
+          path: release/cc-ssh-android-arm64-x86_64.apk
+          if-no-files-found: error
+
+      - name: Attach APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/cc-ssh-android-arm64-x86_64.apk
+          generate_release_notes: true

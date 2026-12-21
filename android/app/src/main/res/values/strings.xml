@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">cc-ssh</string>
+    <string name="nav_hosts">主机</string>
+    <string name="nav_terminal">终端</string>
+    <string name="nav_mcp">MCP</string>
+    <string name="nav_settings">设置</string>
+    <string name="back">返回</string>
+    <string name="clear">清除</string>
+    <string name="copy">复制</string>
+    <string name="code">配置</string>
+</resources>

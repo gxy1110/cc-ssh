@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dk_back">Back</string>
+    <string name="dk_search">Search</string>
+    <string name="dk_clear">Clear</string>
+    <string name="dk_empty">No match</string>
+    <string name="dk_copy">Copy</string>
+    <string name="dk_copied">Copied</string>
+    <string name="dk_code">Code</string>
+    <string name="dk_reveal">Show password</string>
+    <string name="dk_hide">Hide password</string>
+    <string name="dk_invalid_color">Use six hexadecimal digits</string>
+    <string name="dk_apply">Apply</string>
+    <string name="dk_close">Close</string>
+    <string name="dk_loading">Loading</string>
+</resources>

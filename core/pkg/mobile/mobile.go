@@ -56,16 +56,16 @@ func Start(dataDir string, listenAddr string, version string, ks KeyStoreBridge)
 	return &Engine{inst: inst}, nil
 }
 
-// URL returns the local HTTP base URL (e.g. http://127.0.0.1:2280).
-func (e *Engine) URL() string {
+// BaseUrl returns the local HTTP base URL (e.g. http://127.0.0.1:2280).
+func (e *Engine) BaseUrl() string {
 	if e == nil || e.inst == nil {
 		return ""
 	}
 	return e.inst.URL()
 }
 
-// MCPURL returns the Streamable HTTP MCP endpoint URL.
-func (e *Engine) MCPURL() string {
+// McpUrl returns the Streamable HTTP MCP endpoint URL.
+func (e *Engine) McpUrl() string {
 	if e == nil || e.inst == nil {
 		return ""
 	}
