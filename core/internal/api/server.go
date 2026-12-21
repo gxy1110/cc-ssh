@@ -112,12 +112,16 @@ func (s *Server) Handler() http.Handler {
 	// SFTP.
 	mux.HandleFunc("GET /api/sftp/{host_id}/list", s.requireAuth(s.handleSFTPList))
 	mux.HandleFunc("GET /api/sftp/{host_id}/read", s.requireAuth(s.handleSFTPRead))
+	mux.HandleFunc("GET /api/sftp/{host_id}/preview", s.requireAuth(s.handleSFTPPreview))
 	mux.HandleFunc("PUT /api/sftp/{host_id}/write", s.requireAuth(s.handleSFTPWrite))
 	mux.HandleFunc("POST /api/sftp/{host_id}/mkdir", s.requireAuth(s.handleSFTPMkdir))
 	mux.HandleFunc("POST /api/sftp/{host_id}/rename", s.requireAuth(s.handleSFTPRename))
 	mux.HandleFunc("POST /api/sftp/{host_id}/chmod", s.requireAuth(s.handleSFTPChmod))
 	mux.HandleFunc("DELETE /api/sftp/{host_id}/remove", s.requireAuth(s.handleSFTPRemove))
+	mux.HandleFunc("POST /api/sftp/{host_id}/batch-remove", s.requireAuth(s.handleSFTPBatchRemove))
+	mux.HandleFunc("POST /api/sftp/{host_id}/batch-chmod", s.requireAuth(s.handleSFTPBatchChmod))
 	mux.HandleFunc("GET /api/sftp/{host_id}/download", s.requireAuth(s.handleSFTPDownload))
+	mux.HandleFunc("POST /api/sftp/{host_id}/download-zip", s.requireAuth(s.handleSFTPDownloadZip))
 	mux.HandleFunc("POST /api/sftp/{host_id}/upload", s.requireAuth(s.handleSFTPUpload))
 
 	// Real-time Server Monitor.
@@ -680,6 +684,86 @@ func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
 	if _, _, err := s.sftp.DownloadStream(r.Context(), hostID, target, w); err != nil {
 		// Headers may already be written; best-effort error.
+		return
+	}
+}
+
+func (s *Server) handleSFTPPreview(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("host_id")
+	target := r.URL.Query().Get("path")
+	if target == "" {
+		writeErr(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	data, contentType, filename, err := s.sftp.ReadPreview(r.Context(), hostID, target, 25*1024*1024)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename=%q`, filename))
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if strings.Contains(contentType, "svg") {
+		w.Header().Set("Content-Security-Policy", "sandbox")
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleSFTPBatchRemove(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("host_id")
+	var body struct {
+		Paths []string `json:"paths"`
+	}
+	if err := decodeJSON(r, &body); err != nil || len(body.Paths) == 0 {
+		writeErr(w, http.StatusBadRequest, "paths array is required")
+		return
+	}
+	n, err := s.sftp.BatchRemove(r.Context(), hostID, body.Paths)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": n})
+}
+
+func (s *Server) handleSFTPBatchChmod(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("host_id")
+	var body struct {
+		Paths []string `json:"paths"`
+		Mode  string   `json:"mode"`
+	}
+	if err := decodeJSON(r, &body); err != nil || len(body.Paths) == 0 || body.Mode == "" {
+		writeErr(w, http.StatusBadRequest, "paths and octal mode are required")
+		return
+	}
+	parsed, err := strconv.ParseUint(body.Mode, 8, 32)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid octal mode")
+		return
+	}
+	n, err := s.sftp.BatchChmod(r.Context(), hostID, body.Paths, os.FileMode(parsed))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": n})
+}
+
+func (s *Server) handleSFTPDownloadZip(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("host_id")
+	var body struct {
+		Paths []string `json:"paths"`
+	}
+	if err := decodeJSON(r, &body); err != nil || len(body.Paths) == 0 {
+		writeErr(w, http.StatusBadRequest, "paths array is required")
+		return
+	}
+	filename := fmt.Sprintf("cc-ssh-files-%s.zip", time.Now().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	if err := s.sftp.DownloadZipStream(r.Context(), hostID, body.Paths, w); err != nil {
 		return
 	}
 }

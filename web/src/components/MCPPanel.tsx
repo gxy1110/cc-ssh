@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Bot, KeyRound, Plus, Copy, Check, Ban, Trash2, Eye, ShieldCheck } from 'lucide-react';
+import { Bot, KeyRound, Plus, Copy, Check, Ban, Trash2, Eye, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { api } from '../api';
+import { copyToClipboard } from '../utils/clipboard';
 import type { HostPublic, MCPToken, SessionInfo } from '../types';
 
 interface Props {
@@ -21,7 +22,9 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
   const [expiresInDays, setExpiresInDays] = useState(0);
 
   const [newRawToken, setNewRawToken] = useState('');
+  const [previewToken, setPreviewToken] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+  const [copyError, setCopyError] = useState('');
 
   const load = async () => {
     const [tRes, tlRes] = await Promise.all([api.listTokens(), api.listMCPTools()]);
@@ -33,10 +36,15 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
     void load();
   }, []);
 
-  const copyText = (key: string, text: string) => {
-    void navigator.clipboard.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(''), 1800);
+  const handleCopy = async (key: string, text: string) => {
+    setCopyError('');
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 2000);
+    } else {
+      setCopyError('浏览器阻止了剪贴板访问，请手动全选下方代码块复制');
+    }
   };
 
   const handleCreate = async (e: React.FormEvent) => {
@@ -52,6 +60,7 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
       expires_in_days: Number(expiresInDays) || 0,
     });
     setNewRawToken(res.raw_token);
+    setPreviewToken(res.raw_token);
     setShowCreate(false);
     setName('');
     setSelectedAliases([]);
@@ -62,7 +71,8 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
   };
 
   const endpointUrl = `${window.location.origin}/mcp`;
-  const sampleToken = newRawToken || 'ccssh_YOUR_TOKEN_HERE';
+  const activeTokenValue = previewToken.trim() || newRawToken.trim() || 'ccssh_YOUR_TOKEN_HERE';
+  const usingPlaceholder = activeTokenValue === 'ccssh_YOUR_TOKEN_HERE';
 
   const httpConfig = JSON.stringify(
     {
@@ -70,7 +80,7 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
         'cc-ssh': {
           url: endpointUrl,
           headers: {
-            Authorization: `Bearer ${sampleToken}`,
+            Authorization: `Bearer ${activeTokenValue}`,
           },
         },
       },
@@ -86,7 +96,7 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
           command: 'cc-ssh',
           args: ['mcp', 'bridge', '--url', endpointUrl],
           env: {
-            CC_SSH_MCP_TOKEN: sampleToken,
+            CC_SSH_MCP_TOKEN: activeTokenValue,
           },
         },
       },
@@ -155,18 +165,18 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
       {newRawToken && (
         <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-4 space-y-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-emerald-600 dark:text-emerald-300">
-            <ShieldCheck className="w-4 h-4" /> Token 已签发（明文仅展示这一次，请立即复制保存）
+            <ShieldCheck className="w-4 h-4" /> Token 已签发（明文仅展示这一次，且已自动填入下方配置模板）
           </div>
           <div className="flex items-center gap-2">
             <code className="flex-1 rounded-lg bg-slate-950 text-emerald-300 px-3 py-2 font-mono text-xs break-all">
               {newRawToken}
             </code>
             <button
-              onClick={() => copyText('raw', newRawToken)}
-              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-emerald-500 text-slate-950 font-semibold text-xs cursor-pointer"
+              onClick={() => void handleCopy('raw', newRawToken)}
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs cursor-pointer shrink-0"
             >
               {copiedKey === 'raw' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              复制
+              {copiedKey === 'raw' ? '已复制' : '复制'}
             </button>
           </div>
         </div>
@@ -290,7 +300,7 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
         </div>
         <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
           {tokens.length === 0 ? (
-            <div className="p-6 text-center text-slate-500">尚未签发任何 MCP Token。</div>
+            <div className="p-6 text-center text-slate-500">尚未签发任何 MCP Token，请点击右上角「签发 Agent Token」。</div>
           ) : (
             tokens.map((tok) => (
               <div key={tok.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
@@ -344,31 +354,73 @@ export const MCPPanel: React.FC<Props> = ({ hosts, aiSessions, onWatchSession })
       </div>
 
       {/* Ready-to-copy MCP Client Configs */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-900 dark:text-white">方式 1：Streamable HTTP（推荐直连）</span>
-            <button
-              onClick={() => copyText('http', httpConfig)}
-              className="inline-flex items-center gap-1 text-[11px] text-sky-500 hover:underline cursor-pointer"
-            >
-              {copiedKey === 'http' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />} 复制配置
-            </button>
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">客户端接入配置模板</span>
+            {usingPlaceholder && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[11px]">
+                <AlertTriangle className="w-3 h-3" /> 当前为占位符，签发或粘贴真实 Token 后复制
+              </span>
+            )}
           </div>
-          <pre className="rounded-xl bg-slate-950 text-sky-300 p-3 font-mono text-[11px] overflow-x-auto">{httpConfig}</pre>
+          <input
+            type="password"
+            value={previewToken}
+            onChange={(e) => setPreviewToken(e.target.value)}
+            placeholder="可选：临时粘贴已有 ccssh_... Token 自动填入"
+            className="w-64 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-500"
+          />
         </div>
 
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-900 dark:text-white">方式 2：stdio Bridge（兼容仅支持 stdio 客户端）</span>
-            <button
-              onClick={() => copyText('bridge', bridgeConfig)}
-              className="inline-flex items-center gap-1 text-[11px] text-sky-500 hover:underline cursor-pointer"
-            >
-              {copiedKey === 'bridge' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />} 复制配置
-            </button>
+        {copyError && (
+          <div className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-400">{copyError}</div>
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                方式 1：Streamable HTTP（Antigravity / Cursor / Claude 推荐）
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopy('http', httpConfig)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                  copiedKey === 'http'
+                    ? 'bg-emerald-500/20 text-emerald-500'
+                    : 'bg-sky-500/10 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20'
+                }`}
+              >
+                {copiedKey === 'http' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedKey === 'http' ? '已复制' : '复制配置'}
+              </button>
+            </div>
+            <pre className="rounded-xl bg-slate-950 text-sky-300 p-3 font-mono text-[11px] overflow-x-auto select-all">
+              {httpConfig}
+            </pre>
           </div>
-          <pre className="rounded-xl bg-slate-950 text-emerald-300 p-3 font-mono text-[11px] overflow-x-auto">{bridgeConfig}</pre>
+
+          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-900 dark:text-white">方式 2：stdio Bridge（兼容仅支持 stdio 客户端）</span>
+              <button
+                type="button"
+                onClick={() => void handleCopy('bridge', bridgeConfig)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                  copiedKey === 'bridge'
+                    ? 'bg-emerald-500/20 text-emerald-500'
+                    : 'bg-sky-500/10 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20'
+                }`}
+              >
+                {copiedKey === 'bridge' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                {copiedKey === 'bridge' ? '已复制' : '复制配置'}
+              </button>
+            </div>
+            <pre className="rounded-xl bg-slate-950 text-emerald-300 p-3 font-mono text-[11px] overflow-x-auto select-all">
+              {bridgeConfig}
+            </pre>
+          </div>
         </div>
       </div>
     </div>

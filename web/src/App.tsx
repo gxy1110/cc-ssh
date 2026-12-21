@@ -23,13 +23,14 @@ import {
   PanelLeftOpen,
 } from 'lucide-react';
 import { api } from './api';
-import type { AuthStatus, HostPublic, SessionInfo } from './types';
+import type { AuthStatus, FileEntry, HostPublic, SessionInfo } from './types';
 import { LockScreen } from './components/LockScreen';
 import { HostModal } from './components/HostModal';
 import { TerminalPane, type TerminalCommandBus } from './components/TerminalPane';
 import { MonitorSidebar } from './components/MonitorSidebar';
 import { SftpPanel } from './components/SftpPanel';
 import { CodeEditorModal } from './components/CodeEditorModal';
+import { ImagePreviewModal } from './components/ImagePreviewModal';
 import { SnippetsPanel } from './components/SnippetsPanel';
 import { MCPPanel } from './components/MCPPanel';
 import { AuditPanel } from './components/AuditPanel';
@@ -37,6 +38,12 @@ import { SettingsModal } from './components/SettingsModal';
 
 type NavView = 'terminal' | 'mcp' | 'snippets' | 'audit';
 type SplitMode = 'single' | 'horizontal' | 'vertical';
+
+function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
+  const raw = Number(localStorage.getItem(key));
+  if (!Number.isFinite(raw) || raw < min || raw > max) return fallback;
+  return raw;
+}
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -55,15 +62,28 @@ export default function App() {
   const [showMonitor, setShowMonitor] = useState(true);
   const [showSftp, setShowSftp] = useState(true);
 
+  // Resizable panel dimensions (persisted in localStorage)
+  const [leftWidth, setLeftWidth] = useState(() => readStoredNumber('cc-ssh-left-w', 248, 170, 480));
+  const [rightWidth, setRightWidth] = useState(() => readStoredNumber('cc-ssh-right-w', 272, 200, 480));
+  const [sftpHeight, setSftpHeight] = useState(() => readStoredNumber('cc-ssh-sftp-h', 235, 120, 680));
+  const [splitRatio, setSplitRatio] = useState(() => readStoredNumber('cc-ssh-split-r', 50, 20, 80));
+
   const [showBroadcast, setShowBroadcast] = useState(false);
   const [broadcastInput, setBroadcastInput] = useState('');
 
   const [editingHost, setEditingHost] = useState<HostPublic | null | undefined>(undefined);
   const [showSettings, setShowSettings] = useState(false);
   const [editorTarget, setEditorTarget] = useState<{ hostId: string; hostAlias: string; path: string } | null>(null);
+  const [imagePreviewTarget, setImagePreviewTarget] = useState<{
+    hostId: string;
+    hostAlias: string;
+    images: FileEntry[];
+    initialIndex: number;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const busMapRef = useRef<Map<string, TerminalCommandBus>>(new Map());
+  const splitContainerRef = useRef<HTMLDivElement>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -74,6 +94,90 @@ export default function App() {
     document.documentElement.classList.toggle('dark', dark);
     localStorage.setItem('cc-ssh-theme', dark ? 'dark' : 'light');
   }, [dark]);
+
+  useEffect(() => {
+    localStorage.setItem('cc-ssh-left-w', String(Math.round(leftWidth)));
+  }, [leftWidth]);
+  useEffect(() => {
+    localStorage.setItem('cc-ssh-right-w', String(Math.round(rightWidth)));
+  }, [rightWidth]);
+  useEffect(() => {
+    localStorage.setItem('cc-ssh-sftp-h', String(Math.round(sftpHeight)));
+  }, [sftpHeight]);
+  useEffect(() => {
+    localStorage.setItem('cc-ssh-split-r', String(Math.round(splitRatio)));
+  }, [splitRatio]);
+
+  const startDrag = useCallback(
+    (cursor: 'col-resize' | 'row-resize', onMove: (e: MouseEvent) => void) => (ev: React.MouseEvent) => {
+      ev.preventDefault();
+      document.body.style.userSelect = 'none';
+      document.body.style.cursor = cursor;
+
+      const handleMove = (moveEvent: MouseEvent) => onMove(moveEvent);
+      const handleUp = () => {
+        document.body.style.userSelect = '';
+        document.body.style.cursor = '';
+        window.removeEventListener('mousemove', handleMove);
+        window.removeEventListener('mouseup', handleUp);
+      };
+      window.addEventListener('mousemove', handleMove);
+      window.addEventListener('mouseup', handleUp);
+    },
+    [],
+  );
+
+  const onDragLeft = useCallback(
+    (ev: React.MouseEvent) => {
+      const startX = ev.clientX;
+      const startW = leftWidth;
+      startDrag('col-resize', (m) => {
+        const next = Math.max(170, Math.min(480, startW + (m.clientX - startX)));
+        setLeftWidth(next);
+      })(ev);
+    },
+    [leftWidth, startDrag],
+  );
+
+  const onDragRight = useCallback(
+    (ev: React.MouseEvent) => {
+      const startX = ev.clientX;
+      const startW = rightWidth;
+      startDrag('col-resize', (m) => {
+        const next = Math.max(200, Math.min(480, startW - (m.clientX - startX)));
+        setRightWidth(next);
+      })(ev);
+    },
+    [rightWidth, startDrag],
+  );
+
+  const onDragSftp = useCallback(
+    (ev: React.MouseEvent) => {
+      const startY = ev.clientY;
+      const startH = sftpHeight;
+      const maxH = Math.max(240, Math.floor(window.innerHeight * 0.72));
+      startDrag('row-resize', (m) => {
+        const next = Math.max(120, Math.min(maxH, startH - (m.clientY - startY)));
+        setSftpHeight(next);
+      })(ev);
+    },
+    [sftpHeight, startDrag],
+  );
+
+  const onDragSplit = useCallback(
+    (ev: React.MouseEvent) => {
+      const rect = splitContainerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const isVertical = splitMode === 'vertical';
+      startDrag(isVertical ? 'col-resize' : 'row-resize', (m) => {
+        const pct = isVertical
+          ? ((m.clientX - rect.left) / rect.width) * 100
+          : ((m.clientY - rect.top) / rect.height) * 100;
+        setSplitRatio(Math.max(20, Math.min(80, pct)));
+      })(ev);
+    },
+    [splitMode, startDrag],
+  );
 
   const refreshAuth = useCallback(async () => {
     const st = await api.authStatus();
@@ -192,7 +296,6 @@ export default function App() {
   const activeAI = useMemo(() => sessions.filter((s) => s.owner_type === 'ai' && !s.closed), [sessions]);
   const activeTab = openTabs.find((t) => t.id === activeTabId) ?? null;
 
-  // Determine which tabs are visible when in split view (active + second-most-recent tab).
   const visibleSplitTabs = useMemo(() => {
     if (splitMode === 'single' || openTabs.length <= 1) {
       return activeTab ? [activeTab] : [];
@@ -213,6 +316,13 @@ export default function App() {
   if (!authStatus.authenticated) {
     return <LockScreen status={authStatus} onAuthenticated={() => void refreshAuth()} />;
   }
+
+  const isSplitActive = visibleSplitTabs.length > 1;
+  const splitGridStyle: React.CSSProperties | undefined = isSplitActive
+    ? splitMode === 'vertical'
+      ? { gridTemplateColumns: `${splitRatio}% 6px 1fr` }
+      : { gridTemplateRows: `${splitRatio}% 6px 1fr` }
+    : undefined;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
@@ -328,136 +438,144 @@ export default function App() {
 
       {/* Main Body */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Host Sidebar */}
+        {/* Left Host Sidebar (Resizable) */}
         {showLeftSidebar && (
-          <aside className="w-60 shrink-0 flex flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
-            <div className="p-2.5 space-y-2 border-b border-slate-200 dark:border-slate-800">
-              <div className="flex items-center gap-1.5">
-                <div className="relative flex-1">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="搜索别名 / 标签 / IP..."
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 pl-8 pr-2 py-1.5 text-xs focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-                <button
-                  onClick={() => setEditingHost(null)}
-                  title="新建主机"
-                  className="p-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-2 space-y-2 text-xs">
-              {/* Active AI sessions shortcut */}
-              {activeAI.length > 0 && (
-                <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-2 space-y-1">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400 flex items-center gap-1">
-                    <Bot className="w-3 h-3" /> AI 活跃会话 ({activeAI.length})
+          <>
+            <aside
+              style={{ width: `${leftWidth}px` }}
+              className="shrink-0 flex flex-col bg-white dark:bg-slate-900/70 min-w-0"
+            >
+              <div className="p-2.5 space-y-2 border-b border-slate-200 dark:border-slate-800">
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="搜索别名 / 标签 / IP..."
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 pl-8 pr-2 py-1.5 text-xs focus:outline-none focus:border-sky-500"
+                    />
                   </div>
-                  {activeAI.map((s) => (
-                    <button
-                      key={s.id}
-                      onClick={() => openWatchSession(s)}
-                      className="w-full text-left px-2 py-1 rounded-md hover:bg-sky-500/15 flex items-center justify-between cursor-pointer"
-                    >
-                      <span className="font-mono truncate">{s.host_alias}</span>
-                      <span className="text-[10px] text-sky-500">{s.taken_over_by ? '已接管' : '围观'}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {Object.keys(groupedHosts).length === 0 ? (
-                <div className="py-10 text-center text-slate-500 space-y-2">
-                  <Server className="w-6 h-6 mx-auto opacity-40" />
-                  <div>暂无主机</div>
                   <button
                     onClick={() => setEditingHost(null)}
-                    className="text-sky-500 hover:underline cursor-pointer"
+                    title="新建主机"
+                    className="p-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 cursor-pointer shrink-0"
                   >
-                    + 添加第一台服务器
+                    <Plus className="w-4 h-4" />
                   </button>
                 </div>
-              ) : (
-                Object.entries(groupedHosts).map(([grp, list]) => {
-                  const collapsed = Boolean(collapsedGroups[grp]);
-                  return (
-                    <div key={grp}>
-                      <button
-                        onClick={() => setCollapsedGroups((p) => ({ ...p, [grp]: !collapsed }))}
-                        className="w-full flex items-center justify-between px-1.5 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
-                      >
-                        <span className="inline-flex items-center gap-1">
-                          {collapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                          {grp}
-                        </span>
-                        <span className="text-[10px] opacity-70">{list.length}</span>
-                      </button>
-                      {!collapsed && (
-                        <div className="space-y-0.5 mt-0.5">
-                          {list.map((h) => (
-                            <div
-                              key={h.id}
-                              onClick={() => void openHostTerminal(h)}
-                              className="group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/70 cursor-pointer"
-                            >
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
-                                    {h.alias}
-                                  </span>
-                                  {h.ai_enabled && (
-                                    <span
-                                      title="已开放给 AI MCP（仅别名可见）"
-                                      className="px-1 py-0.2 rounded bg-sky-500/15 text-sky-500 text-[9px] font-bold shrink-0"
-                                    >
-                                      AI
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="text-[10px] font-mono text-slate-400 truncate">
-                                  {h.username}@{h.address}:{h.port}
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0">
-                                <button
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    setEditingHost(h);
-                                  }}
-                                  title="编辑"
-                                  className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 hover:text-sky-500 cursor-pointer"
-                                >
-                                  <Pencil className="w-3 h-3" />
-                                </button>
-                                <button
-                                  onClick={async (ev) => {
-                                    ev.stopPropagation();
-                                    if (!window.confirm(`确认删除主机 ${h.alias}？`)) return;
-                                    await api.deleteHost(h.id);
-                                    await refreshData();
-                                  }}
-                                  title="删除"
-                                  className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-2 space-y-2 text-xs">
+                {activeAI.length > 0 && (
+                  <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-2 space-y-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-600 dark:text-sky-400 flex items-center gap-1">
+                      <Bot className="w-3 h-3" /> AI 活跃会话 ({activeAI.length})
                     </div>
-                  );
-                })
-              )}
-            </div>
-          </aside>
+                    {activeAI.map((s) => (
+                      <button
+                        key={s.id}
+                        onClick={() => openWatchSession(s)}
+                        className="w-full text-left px-2 py-1 rounded-md hover:bg-sky-500/15 flex items-center justify-between cursor-pointer"
+                      >
+                        <span className="font-mono truncate">{s.host_alias}</span>
+                        <span className="text-[10px] text-sky-500">{s.taken_over_by ? '已接管' : '围观'}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {Object.keys(groupedHosts).length === 0 ? (
+                  <div className="py-10 text-center text-slate-500 space-y-2">
+                    <Server className="w-6 h-6 mx-auto opacity-40" />
+                    <div>暂无主机</div>
+                    <button onClick={() => setEditingHost(null)} className="text-sky-500 hover:underline cursor-pointer">
+                      + 添加第一台服务器
+                    </button>
+                  </div>
+                ) : (
+                  Object.entries(groupedHosts).map(([grp, list]) => {
+                    const collapsed = Boolean(collapsedGroups[grp]);
+                    return (
+                      <div key={grp}>
+                        <button
+                          onClick={() => setCollapsedGroups((p) => ({ ...p, [grp]: !collapsed }))}
+                          className="w-full flex items-center justify-between px-1.5 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-1 truncate">
+                            {collapsed ? <ChevronRight className="w-3 h-3 shrink-0" /> : <ChevronDown className="w-3 h-3 shrink-0" />}
+                            <span className="truncate">{grp}</span>
+                          </span>
+                          <span className="text-[10px] opacity-70">{list.length}</span>
+                        </button>
+                        {!collapsed && (
+                          <div className="space-y-0.5 mt-0.5">
+                            {list.map((h) => (
+                              <div
+                                key={h.id}
+                                onClick={() => void openHostTerminal(h)}
+                                className="group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800/70 cursor-pointer"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                                      {h.alias}
+                                    </span>
+                                    {h.ai_enabled && (
+                                      <span
+                                        title="已开放给 AI MCP（仅别名可见）"
+                                        className="px-1 py-0.2 rounded bg-sky-500/15 text-sky-500 text-[9px] font-bold shrink-0"
+                                      >
+                                        AI
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-slate-400 truncate">
+                                    {h.username}@{h.address}:{h.port}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0">
+                                  <button
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      setEditingHost(h);
+                                    }}
+                                    title="编辑"
+                                    className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 hover:text-sky-500 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    onClick={async (ev) => {
+                                      ev.stopPropagation();
+                                      if (!window.confirm(`确认删除主机 ${h.alias}？`)) return;
+                                      await api.deleteHost(h.id);
+                                      await refreshData();
+                                    }}
+                                    title="删除"
+                                    className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </aside>
+            {/* Left Sidebar Resize Handle */}
+            <div
+              onMouseDown={onDragLeft}
+              onDoubleClick={() => setLeftWidth(248)}
+              title="拖拽调节左侧栏宽度（双击恢复默认）"
+              className="w-1.5 shrink-0 cursor-col-resize bg-slate-200/80 dark:bg-slate-800/90 hover:bg-sky-500/60 active:bg-sky-500 transition-colors"
+            />
+          </>
         )}
 
         {/* Main Workspace Area */}
@@ -468,7 +586,7 @@ export default function App() {
 
           {nav === 'terminal' && (
             <div className="flex-1 min-h-0 flex overflow-hidden">
-              {/* Center: Tabs + Terminal(s) + SFTP */}
+              {/* Center: Tabs + Terminal(s) + Resizable SFTP */}
               <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
                 {/* Tab Bar */}
                 <div className="h-9 shrink-0 flex items-center gap-1 px-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/50 overflow-x-auto">
@@ -535,9 +653,9 @@ export default function App() {
                   </form>
                 )}
 
-                {/* Terminal Viewport (Single or Split) */}
+                {/* Terminal Viewport (Single or Resizable Split) */}
                 <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-                  <div className="flex-1 min-h-0 relative">
+                  <div ref={splitContainerRef} className="flex-1 min-h-0 relative">
                     {openTabs.length === 0 ? (
                       <div className="h-full flex flex-col items-center justify-center p-6 text-center space-y-3">
                         <div className="h-14 w-14 rounded-2xl bg-sky-500/10 border border-sky-500/25 flex items-center justify-center text-sky-500">
@@ -563,21 +681,22 @@ export default function App() {
                         </div>
                       </div>
                     ) : (
-                      <div
-                        className={`h-full w-full grid ${
-                          visibleSplitTabs.length > 1
-                            ? splitMode === 'vertical'
-                              ? 'grid-cols-2 divide-x divide-slate-200 dark:divide-slate-800'
-                              : 'grid-rows-2 divide-y divide-slate-200 dark:divide-slate-800'
-                            : 'grid-cols-1'
-                        }`}
-                      >
+                      <div className="h-full w-full grid" style={splitGridStyle}>
                         {openTabs.map((t) => {
-                          const isVisible = visibleSplitTabs.some((vt) => vt.id === t.id);
+                          const visIndex = visibleSplitTabs.findIndex((vt) => vt.id === t.id);
+                          const isVisible = visIndex !== -1;
+                          const gridAreaStyle: React.CSSProperties | undefined =
+                            isSplitActive && isVisible
+                              ? splitMode === 'vertical'
+                                ? { gridColumn: visIndex === 0 ? 1 : 3, gridRow: 1 }
+                                : { gridRow: visIndex === 0 ? 1 : 3, gridColumn: 1 }
+                              : undefined;
+
                           return (
                             <div
                               key={t.id}
                               onClick={() => setActiveTabId(t.id)}
+                              style={gridAreaStyle}
                               className={`min-h-0 min-w-0 h-full w-full ${isVisible ? 'block' : 'hidden'}`}
                             >
                               <TerminalPane
@@ -594,28 +713,69 @@ export default function App() {
                             </div>
                           );
                         })}
+
+                        {isSplitActive && (
+                          <div
+                            onMouseDown={onDragSplit}
+                            onDoubleClick={() => setSplitRatio(50)}
+                            title="拖拽调节分屏比例（双击恢复 50/50）"
+                            style={
+                              splitMode === 'vertical'
+                                ? { gridColumn: 2, gridRow: 1 }
+                                : { gridRow: 2, gridColumn: 1 }
+                            }
+                            className={`${
+                              splitMode === 'vertical' ? 'cursor-col-resize' : 'cursor-row-resize'
+                            } bg-slate-200 dark:bg-slate-800 hover:bg-sky-500/60 active:bg-sky-500 transition-colors`}
+                          />
+                        )}
                       </div>
                     )}
                   </div>
 
-                  {/* Bottom Docked SFTP Panel */}
+                  {/* Bottom Resizable Docked SFTP Panel */}
                   {showSftp && (
-                    <div className="h-56 shrink-0 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-                      <SftpPanel
-                        hostId={activeTab?.host_id ?? null}
-                        hostAlias={activeTab?.host_alias}
-                        onEditFile={(hostId, hostAlias, path) => setEditorTarget({ hostId, hostAlias, path })}
+                    <>
+                      <div
+                        onMouseDown={onDragSftp}
+                        onDoubleClick={() => setSftpHeight(235)}
+                        title="拖拽调节 SFTP 面板高度（双击恢复默认）"
+                        className="h-1.5 shrink-0 cursor-row-resize bg-slate-200/80 dark:bg-slate-800/90 hover:bg-sky-500/60 active:bg-sky-500 transition-colors"
                       />
-                    </div>
+                      <div
+                        style={{ height: `${sftpHeight}px` }}
+                        className="shrink-0 bg-white dark:bg-slate-950 min-h-0 overflow-hidden"
+                      >
+                        <SftpPanel
+                          hostId={activeTab?.host_id ?? null}
+                          hostAlias={activeTab?.host_alias}
+                          onEditFile={(hostId, hostAlias, path) => setEditorTarget({ hostId, hostAlias, path })}
+                          onPreviewImages={(hostId, hostAlias, images, initialIndex) =>
+                            setImagePreviewTarget({ hostId, hostAlias, images, initialIndex })
+                          }
+                        />
+                      </div>
+                    </>
                   )}
                 </div>
               </div>
 
-              {/* Right FinalShell-style Real-time Monitor Sidebar */}
+              {/* Right Resizable Monitor Sidebar */}
               {showMonitor && (
-                <aside className="w-64 shrink-0 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 hidden lg:block">
-                  <MonitorSidebar hostId={activeTab?.host_id ?? null} hostAlias={activeTab?.host_alias} />
-                </aside>
+                <>
+                  <div
+                    onMouseDown={onDragRight}
+                    onDoubleClick={() => setRightWidth(272)}
+                    title="拖拽调节监控侧栏宽度（双击恢复默认）"
+                    className="w-1.5 shrink-0 cursor-col-resize bg-slate-200/80 dark:bg-slate-800/90 hover:bg-sky-500/60 active:bg-sky-500 transition-colors"
+                  />
+                  <aside
+                    style={{ width: `${rightWidth}px` }}
+                    className="shrink-0 bg-white dark:bg-slate-900/70 min-w-0 overflow-hidden"
+                  >
+                    <MonitorSidebar hostId={activeTab?.host_id ?? null} hostAlias={activeTab?.host_alias} />
+                  </aside>
+                </>
               )}
             </div>
           )}
@@ -642,6 +802,23 @@ export default function App() {
           filePath={editorTarget.path}
           dark={dark}
           onClose={() => setEditorTarget(null)}
+        />
+      )}
+
+      {imagePreviewTarget && (
+        <ImagePreviewModal
+          hostId={imagePreviewTarget.hostId}
+          hostAlias={imagePreviewTarget.hostAlias}
+          images={imagePreviewTarget.images}
+          initialIndex={imagePreviewTarget.initialIndex}
+          onClose={() => setImagePreviewTarget(null)}
+          onOpenAsText={(filePath) =>
+            setEditorTarget({
+              hostId: imagePreviewTarget.hostId,
+              hostAlias: imagePreviewTarget.hostAlias,
+              path: filePath,
+            })
+          }
         />
       )}
 

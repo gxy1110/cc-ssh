@@ -93,6 +93,29 @@ export const api = {
     }),
   sftpRemove: (hostId: string, path: string) =>
     request<{ ok: boolean }>(`/api/sftp/${encodeURIComponent(hostId)}/remove?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
+  sftpBatchRemove: (hostId: string, paths: string[]) =>
+    request<{ ok: boolean; deleted: number }>(`/api/sftp/${encodeURIComponent(hostId)}/batch-remove`, {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
+    }),
+  sftpBatchChmod: (hostId: string, paths: string[], mode: string) =>
+    request<{ ok: boolean; updated: number }>(`/api/sftp/${encodeURIComponent(hostId)}/batch-chmod`, {
+      method: 'POST',
+      body: JSON.stringify({ paths, mode }),
+    }),
+  sftpDownloadZip: async (hostId: string, paths: string[]): Promise<Blob> => {
+    const res = await fetch(`/api/sftp/${encodeURIComponent(hostId)}/download-zip`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      throw new Error(err.error || 'download zip failed');
+    }
+    return res.blob();
+  },
   sftpUpload: (hostId: string, dirPath: string, files: FileList | File[]) => {
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append('files', f, f.name));
@@ -103,6 +126,8 @@ export const api = {
   },
   sftpDownloadUrl: (hostId: string, filePath: string) =>
     `/api/sftp/${encodeURIComponent(hostId)}/download?path=${encodeURIComponent(filePath)}`,
+  sftpPreviewUrl: (hostId: string, filePath: string) =>
+    `/api/sftp/${encodeURIComponent(hostId)}/preview?path=${encodeURIComponent(filePath)}`,
 
   // Monitor
   monitorSnapshot: (hostId: string) => request<ServerMetrics>(`/api/monitor/${encodeURIComponent(hostId)}`),

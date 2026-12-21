@@ -1,9 +1,12 @@
 package sftp
 
 import (
+	"archive/zip"
 	"context"
 	"fmt"
 	"io"
+	"mime"
+	"net/http"
 	"os"
 	"path"
 	"sort"
@@ -328,4 +331,195 @@ func (s *Service) UploadStream(ctx context.Context, hostID, remotePath string, r
 		return err
 	})
 	return written, err
+}
+
+// ReadPreview reads up to maxBytes of a remote file and determines its MIME content type for inline preview.
+func (s *Service) ReadPreview(ctx context.Context, hostID, remotePath string, maxBytes int64) ([]byte, string, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 25 * 1024 * 1024 // 25 MiB cap for inline image/media preview
+	}
+	var (
+		data        []byte
+		contentType string
+		filename    string
+	)
+	err := s.withClient(ctx, hostID, func(c *pkgsftp.Client) error {
+		resolved, err := normalizeRemotePath(c, remotePath)
+		if err != nil {
+			return err
+		}
+		filename = path.Base(resolved)
+		info, err := c.Stat(resolved)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return fmt.Errorf("cannot preview a directory")
+		}
+		if info.Size() > maxBytes {
+			return fmt.Errorf("file too large for inline preview (%d bytes, max %d bytes)", info.Size(), maxBytes)
+		}
+		f, err := c.Open(resolved)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		buf, err := io.ReadAll(io.LimitReader(f, maxBytes))
+		if err != nil {
+			return err
+		}
+		data = buf
+		contentType = detectContentType(filename, buf)
+		return nil
+	})
+	return data, contentType, filename, err
+}
+
+// BatchRemove deletes multiple remote files or directories over a single SFTP session.
+func (s *Service) BatchRemove(ctx context.Context, hostID string, paths []string) (int, error) {
+	deleted := 0
+	err := s.withClient(ctx, hostID, func(c *pkgsftp.Client) error {
+		for _, raw := range paths {
+			resolved, err := normalizeRemotePath(c, raw)
+			if err != nil {
+				return err
+			}
+			if resolved == "/" {
+				return fmt.Errorf("refusing to remove root directory /")
+			}
+			if err := removeRecursive(c, resolved); err != nil {
+				return fmt.Errorf("remove %s: %w", resolved, err)
+			}
+			deleted++
+		}
+		return nil
+	})
+	return deleted, err
+}
+
+// BatchChmod updates permissions on multiple remote paths over a single SFTP session.
+func (s *Service) BatchChmod(ctx context.Context, hostID string, paths []string, mode os.FileMode) (int, error) {
+	updated := 0
+	err := s.withClient(ctx, hostID, func(c *pkgsftp.Client) error {
+		for _, raw := range paths {
+			resolved, err := normalizeRemotePath(c, raw)
+			if err != nil {
+				return err
+			}
+			if err := c.Chmod(resolved, mode); err != nil {
+				return fmt.Errorf("chmod %s: %w", resolved, err)
+			}
+			updated++
+		}
+		return nil
+	})
+	return updated, err
+}
+
+// DownloadZipStream archives multiple remote files/directories into a ZIP stream written to w.
+func (s *Service) DownloadZipStream(ctx context.Context, hostID string, paths []string, w io.Writer) error {
+	return s.withClient(ctx, hostID, func(c *pkgsftp.Client) error {
+		zw := zip.NewWriter(w)
+		defer zw.Close()
+
+		usedNames := make(map[string]int)
+		uniqueName := func(base string) string {
+			base = strings.TrimLeft(path.Clean("/"+base), "/")
+			if base == "" {
+				base = "file"
+			}
+			n := usedNames[base]
+			usedNames[base] = n + 1
+			if n == 0 {
+				return base
+			}
+			ext := path.Ext(base)
+			stem := strings.TrimSuffix(base, ext)
+			return fmt.Sprintf("%s_%d%s", stem, n, ext)
+		}
+
+		var addNode func(remotePath, arcPrefix string) error
+		addNode = func(remotePath, arcPrefix string) error {
+			info, err := c.Stat(remotePath)
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				entries, err := c.ReadDir(remotePath)
+				if err != nil {
+					return err
+				}
+				if len(entries) == 0 {
+					_, _ = zw.Create(strings.TrimSuffix(arcPrefix, "/") + "/")
+					return nil
+				}
+				for _, e := range entries {
+					if err := addNode(path.Join(remotePath, e.Name()), path.Join(arcPrefix, e.Name())); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			hdr, err := zip.FileInfoHeader(info)
+			if err != nil {
+				return err
+			}
+			hdr.Name = arcPrefix
+			hdr.Method = zip.Deflate
+			fw, err := zw.CreateHeader(hdr)
+			if err != nil {
+				return err
+			}
+			src, err := c.Open(remotePath)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(fw, src)
+			_ = src.Close()
+			return copyErr
+		}
+
+		for _, raw := range paths {
+			resolved, err := normalizeRemotePath(c, raw)
+			if err != nil {
+				return err
+			}
+			topName := uniqueName(path.Base(resolved))
+			if err := addNode(resolved, topName); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func detectContentType(filename string, data []byte) string {
+	ext := strings.ToLower(path.Ext(filename))
+	switch ext {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".bmp":
+		return "image/bmp"
+	case ".ico":
+		return "image/x-icon"
+	case ".avif":
+		return "image/avif"
+	case ".pdf":
+		return "application/pdf"
+	}
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		return ct
+	}
+	if len(data) > 0 {
+		return http.DetectContentType(data)
+	}
+	return "application/octet-stream"
 }

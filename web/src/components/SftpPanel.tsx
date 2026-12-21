@@ -1,7 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Folder,
   FileText,
+  FileArchive,
+  Image as ImageIcon,
+  Eye,
   ArrowUp,
   RefreshCw,
   FolderPlus,
@@ -12,6 +15,8 @@ import {
   Shield,
   Home,
   Loader2,
+  CheckSquare,
+  X,
 } from 'lucide-react';
 import { api } from '../api';
 import type { FileEntry } from '../types';
@@ -20,6 +25,34 @@ interface Props {
   hostId: string | null;
   hostAlias?: string;
   onEditFile: (hostId: string, hostAlias: string, filePath: string) => void;
+  onPreviewImages: (hostId: string, hostAlias: string, images: FileEntry[], initialIndex: number) => void;
+}
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif']);
+const BINARY_EXTS = new Set([
+  'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar',
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
+  'mp4', 'mkv', 'avi', 'mov', 'webm', 'mp3', 'wav', 'flac', 'ogg',
+  'exe', 'dll', 'so', 'dylib', 'bin', 'dmg', 'iso', 'apk', 'aab', 'aar',
+  'woff', 'woff2', 'ttf', 'otf', 'eot',
+  'db', 'sqlite', 'sqlite3', 'jar', 'class', 'pyc', 'wasm',
+]);
+
+function fileExt(name: string): string {
+  const idx = name.lastIndexOf('.');
+  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : '';
+}
+
+function isImageEntry(e: FileEntry): boolean {
+  return !e.is_dir && IMAGE_EXTS.has(fileExt(e.name));
+}
+
+function isPdfEntry(e: FileEntry): boolean {
+  return !e.is_dir && fileExt(e.name) === 'pdf';
+}
+
+function isBinaryEntry(e: FileEntry): boolean {
+  return !e.is_dir && BINARY_EXTS.has(fileExt(e.name));
 }
 
 function formatSize(bytes: number): string {
@@ -29,15 +62,20 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) => {
+export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPreviewImages }) => {
   const [curPath, setCurPath] = useState('');
   const [pathInput, setPathInput] = useState('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [lastClickedIdx, setLastClickedIdx] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const imageEntries = useMemo(() => entries.filter(isImageEntry), [entries]);
 
   const loadDir = async (targetHostId: string, dirPath: string) => {
     setLoading(true);
@@ -47,6 +85,8 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) =>
       setCurPath(res.path);
       setPathInput(res.path);
       setEntries(res.entries);
+      setSelectedPaths(new Set());
+      setLastClickedIdx(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载目录失败');
     } finally {
@@ -57,6 +97,8 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) =>
   useEffect(() => {
     if (!hostId) {
       setEntries([]);
+      setSelectedPaths(new Set());
+      setLastClickedIdx(null);
       setCurPath('');
       setPathInput('');
       setError('');
@@ -67,11 +109,75 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) =>
 
   if (!hostId) {
     return (
-      <div className="h-full flex items-center justify-center text-xs text-slate-500">
-        打开任意服务器终端后，此处将同步显示 SFTP 文件管理器（支持拖拽上传与 CodeMirror 在线编辑）
+      <div className="h-full flex items-center justify-center text-xs text-slate-500 px-4 text-center">
+        打开任意服务器终端后，此处将同步显示 SFTP 文件管理器（支持多选、拖拽上传、图片预览与 CodeMirror 在线编辑）
       </div>
     );
   }
+
+  const allSelected = entries.length > 0 && selectedPaths.size === entries.length;
+
+  const toggleAll = () => {
+    if (allSelected) {
+      setSelectedPaths(new Set());
+    } else {
+      setSelectedPaths(new Set(entries.map((e) => e.path)));
+    }
+    setLastClickedIdx(null);
+  };
+
+  const toggleOne = (entryPath: string, idx: number) => {
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(entryPath)) next.delete(entryPath);
+      else next.add(entryPath);
+      return next;
+    });
+    setLastClickedIdx(idx);
+  };
+
+  const handleRowClick = (e: React.MouseEvent, entry: FileEntry, idx: number) => {
+    if (e.shiftKey && lastClickedIdx !== null) {
+      const [start, end] = lastClickedIdx < idx ? [lastClickedIdx, idx] : [idx, lastClickedIdx];
+      setSelectedPaths((prev) => {
+        const next = new Set(e.ctrlKey || e.metaKey ? prev : []);
+        for (let i = start; i <= end; i++) {
+          if (entries[i]) next.add(entries[i].path);
+        }
+        return next;
+      });
+      return;
+    }
+    if (e.ctrlKey || e.metaKey) {
+      toggleOne(entry.path, idx);
+      return;
+    }
+    setSelectedPaths(new Set([entry.path]));
+    setLastClickedIdx(idx);
+  };
+
+  const openEntry = (entry: FileEntry) => {
+    if (entry.is_dir) {
+      void loadDir(hostId, entry.path);
+      return;
+    }
+    if (isImageEntry(entry)) {
+      const imgIdx = imageEntries.findIndex((img) => img.path === entry.path);
+      onPreviewImages(hostId, hostAlias || '', imageEntries, Math.max(0, imgIdx));
+      return;
+    }
+    if (isPdfEntry(entry)) {
+      window.open(api.sftpPreviewUrl(hostId, entry.path), '_blank', 'noopener');
+      return;
+    }
+    if (isBinaryEntry(entry)) {
+      if (window.confirm(`"${entry.name}" 属于二进制文件，直接文本打开可能乱码。是否直接下载到本地？`)) {
+        window.location.href = api.sftpDownloadUrl(hostId, entry.path);
+      }
+      return;
+    }
+    onEditFile(hostId, hostAlias || '', entry.path);
+  };
 
   const goParent = () => {
     if (!curPath || curPath === '/') return;
@@ -137,6 +243,78 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) =>
       await loadDir(hostId, curPath);
     } catch (err) {
       setError(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  const selectedEntries = entries.filter((e) => selectedPaths.has(e.path));
+
+  const handleBatchDownload = async () => {
+    if (selectedEntries.length === 0) return;
+    // Single regular file -> direct stream download
+    if (selectedEntries.length === 1 && !selectedEntries[0].is_dir) {
+      window.location.href = api.sftpDownloadUrl(hostId, selectedEntries[0].path);
+      return;
+    }
+    setBatchBusy(true);
+    setError('');
+    try {
+      const blob = await api.sftpDownloadZip(
+        hostId,
+        selectedEntries.map((e) => e.path),
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${hostAlias || 'files'}-${selectedEntries.length}items.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '打包下载失败');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchChmod = async () => {
+    if (selectedEntries.length === 0) return;
+    const mode = window.prompt(`批量修改已选 ${selectedEntries.length} 项权限（八进制，如 0644 / 0755）`, '0644');
+    if (!mode?.trim()) return;
+    setBatchBusy(true);
+    setError('');
+    try {
+      await api.sftpBatchChmod(
+        hostId,
+        selectedEntries.map((e) => e.path),
+        mode.trim(),
+      );
+      await loadDir(hostId, curPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '批量修改权限失败');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    if (selectedEntries.length === 0) return;
+    const preview = selectedEntries
+      .slice(0, 5)
+      .map((e) => e.name)
+      .join('、');
+    const more = selectedEntries.length > 5 ? ` 等 ${selectedEntries.length} 项` : '';
+    if (!window.confirm(`确认永久删除已选中的 ${preview}${more}？（目录将递归删除）`)) return;
+    setBatchBusy(true);
+    setError('');
+    try {
+      await api.sftpBatchRemove(
+        hostId,
+        selectedEntries.map((e) => e.path),
+      );
+      await loadDir(hostId, curPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '批量删除失败');
+    } finally {
+      setBatchBusy(false);
     }
   };
 
@@ -220,51 +398,141 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) =>
         />
       </div>
 
+      {/* Multi-Select Bulk Action Bar */}
+      {selectedPaths.size > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-sky-500/10 border-b border-sky-500/25 text-xs shrink-0">
+          <div className="flex items-center gap-2 text-sky-700 dark:text-sky-300 font-medium">
+            <CheckSquare className="w-3.5 h-3.5" />
+            <span>已选 {selectedPaths.size} 项</span>
+            <span className="hidden sm:inline text-[11px] text-slate-500 font-normal">（支持 Ctrl 多选 / Shift 连选）</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={() => void handleBatchDownload()}
+              disabled={batchBusy}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-600 dark:text-emerald-400 font-medium cursor-pointer"
+            >
+              {batchBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Download className="w-3 h-3" />}
+              {selectedEntries.length === 1 && !selectedEntries[0].is_dir ? '下载' : '打包下载 (.zip)'}
+            </button>
+            <button
+              onClick={() => void handleBatchChmod()}
+              disabled={batchBusy}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-200/80 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              <Shield className="w-3 h-3" /> 批量改权限
+            </button>
+            <button
+              onClick={() => void handleBatchDelete()}
+              disabled={batchBusy}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-500/15 hover:bg-rose-500/25 text-rose-500 font-medium cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" /> 批量删除
+            </button>
+            <button
+              onClick={() => setSelectedPaths(new Set())}
+              title="取消选择"
+              className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {error && (
         <div className="px-3 py-1 bg-rose-500/10 text-rose-400 border-b border-rose-500/20 text-[11px]">{error}</div>
       )}
 
       {/* File Table */}
-      <div className="flex-1 min-h-0 overflow-y-auto">
+      <div className="flex-1 min-h-0 overflow-y-auto select-none">
         <table className="w-full text-left border-collapse">
-          <thead className="sticky top-0 bg-slate-100/95 dark:bg-slate-900/95 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800">
+          <thead className="sticky top-0 bg-slate-100/95 dark:bg-slate-900/95 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800 z-10">
             <tr>
-              <th className="py-1.5 px-3 font-medium">名称</th>
+              <th className="py-1.5 pl-3 pr-1 w-8">
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  ref={(el) => {
+                    if (el) el.indeterminate = selectedPaths.size > 0 && !allSelected;
+                  }}
+                  onChange={toggleAll}
+                  className="accent-sky-500 cursor-pointer align-middle"
+                  title="全选 / 取消全选"
+                />
+              </th>
+              <th className="py-1.5 px-2 font-medium">名称</th>
               <th className="py-1.5 px-2 font-medium w-24">大小</th>
-              <th className="py-1.5 px-2 font-medium w-20">权限</th>
+              <th className="py-1.5 px-2 font-medium w-16">权限</th>
               <th className="py-1.5 px-2 font-medium w-36 hidden sm:table-cell">修改时间</th>
-              <th className="py-1.5 px-3 font-medium w-32 text-right">操作</th>
+              <th className="py-1.5 px-3 font-medium w-36 text-right">操作</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
-            {entries.map((e) => (
-              <tr
-                key={e.path}
-                onDoubleClick={() => {
-                  if (e.is_dir) void loadDir(hostId, e.path);
-                  else onEditFile(hostId, hostAlias || '', e.path);
-                }}
-                className="hover:bg-slate-100/80 dark:hover:bg-slate-800/40 group cursor-pointer"
-              >
-                <td className="py-1.5 px-3">
-                  <div className="flex items-center gap-2 min-w-0">
-                    {e.is_dir ? (
-                      <Folder className="w-4 h-4 text-amber-400 shrink-0" />
-                    ) : (
-                      <FileText className="w-4 h-4 text-slate-400 shrink-0" />
-                    )}
-                    <span className="truncate font-mono text-slate-800 dark:text-slate-200">{e.name}</span>
-                  </div>
-                </td>
-                <td className="py-1.5 px-2 font-mono text-slate-500">{e.is_dir ? '-' : formatSize(e.size)}</td>
-                <td className="py-1.5 px-2 font-mono text-slate-500">{e.perm_octal}</td>
-                <td className="py-1.5 px-2 font-mono text-slate-500 hidden sm:table-cell">
-                  {new Date(e.mod_time * 1000).toLocaleString()}
-                </td>
-                <td className="py-1.5 px-3 text-right">
-                  <div className="inline-flex items-center gap-1 opacity-75 group-hover:opacity-100">
-                    {!e.is_dir && (
-                      <>
+            {entries.map((e, idx) => {
+              const selected = selectedPaths.has(e.path);
+              const isImg = isImageEntry(e);
+              const isBin = isBinaryEntry(e);
+              const isSvg = !e.is_dir && fileExt(e.name) === 'svg';
+              return (
+                <tr
+                  key={e.path}
+                  onClick={(ev) => handleRowClick(ev, e, idx)}
+                  onDoubleClick={() => openEntry(e)}
+                  className={`group cursor-pointer transition-colors ${
+                    selected
+                      ? 'bg-sky-500/15 hover:bg-sky-500/20'
+                      : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/40'
+                  }`}
+                >
+                  <td
+                    className="py-1.5 pl-3 pr-1"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      toggleOne(e.path, idx);
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selected}
+                      onChange={() => {}}
+                      className="accent-sky-500 cursor-pointer align-middle"
+                    />
+                  </td>
+                  <td className="py-1.5 px-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {e.is_dir ? (
+                        <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                      ) : isImg ? (
+                        <ImageIcon className="w-4 h-4 text-emerald-400 shrink-0" />
+                      ) : isBin ? (
+                        <FileArchive className="w-4 h-4 text-violet-400 shrink-0" />
+                      ) : (
+                        <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+                      )}
+                      <span className="truncate font-mono text-slate-800 dark:text-slate-200">{e.name}</span>
+                    </div>
+                  </td>
+                  <td className="py-1.5 px-2 font-mono text-slate-500">{e.is_dir ? '-' : formatSize(e.size)}</td>
+                  <td className="py-1.5 px-2 font-mono text-slate-500">{e.perm_octal}</td>
+                  <td className="py-1.5 px-2 font-mono text-slate-500 hidden sm:table-cell">
+                    {new Date(e.mod_time * 1000).toLocaleString()}
+                  </td>
+                  <td className="py-1.5 px-3 text-right">
+                    <div className="inline-flex items-center gap-1 opacity-75 group-hover:opacity-100">
+                      {!e.is_dir && isImg && (
+                        <button
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            openEntry(e);
+                          }}
+                          title="预览图片"
+                          className="p-1 rounded hover:bg-emerald-500/20 text-emerald-500 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {!e.is_dir && (!isImg || isSvg) && !isBin && (
                         <button
                           onClick={(ev) => {
                             ev.stopPropagation();
@@ -275,6 +543,8 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) =>
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
+                      )}
+                      {!e.is_dir && (
                         <a
                           href={api.sftpDownloadUrl(hostId, e.path)}
                           onClick={(ev) => ev.stopPropagation()}
@@ -283,42 +553,42 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) =>
                         >
                           <Download className="w-3.5 h-3.5" />
                         </a>
-                      </>
-                    )}
-                    <button
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        void handleChmod(e);
-                      }}
-                      title="修改权限"
-                      className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 cursor-pointer"
-                    >
-                      <Shield className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        void handleRename(e);
-                      }}
-                      title="重命名"
-                      className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 cursor-pointer"
-                    >
-                      Aa
-                    </button>
-                    <button
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        void handleDelete(e);
-                      }}
-                      title="删除"
-                      className="p-1 rounded hover:bg-rose-500/20 text-rose-400 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            ))}
+                      )}
+                      <button
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          void handleChmod(e);
+                        }}
+                        title="修改权限"
+                        className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 cursor-pointer"
+                      >
+                        <Shield className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          void handleRename(e);
+                        }}
+                        title="重命名"
+                        className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 cursor-pointer"
+                      >
+                        Aa
+                      </button>
+                      <button
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          void handleDelete(e);
+                        }}
+                        title="删除"
+                        className="p-1 rounded hover:bg-rose-500/20 text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
