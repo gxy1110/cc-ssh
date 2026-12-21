@@ -1,6 +1,6 @@
 # Local build artifacts & caches
-bin/
-dist/
+/bin/
+/dist/
 *.exe
 *.aar
 *.apk
