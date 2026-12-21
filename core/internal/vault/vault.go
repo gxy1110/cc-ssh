@@ -36,11 +36,61 @@ const (
 	verifierMagic         = "cc-ssh-vault-v1"
 )
 
+// MachineKeyStore abstracts persistence of the local auto-unlock wrapping key
+// (0600 file on Linux/iStoreOS, Windows DPAPI on Desktop, Android Keystore on Mobile).
+type MachineKeyStore interface {
+	ReadKey() ([]byte, error)
+	WriteKey(key []byte) error
+	DeleteKey() error
+	Exists() bool
+}
+
+type fileMachineKeyStore struct {
+	path string
+}
+
+func (f *fileMachineKeyStore) ReadKey() ([]byte, error) {
+	if f.path == "" {
+		return nil, errors.New("machine key path is not configured")
+	}
+	raw, err := os.ReadFile(f.path)
+	if err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+}
+
+func (f *fileMachineKeyStore) WriteKey(key []byte) error {
+	if f.path == "" {
+		return errors.New("machine key path is not configured")
+	}
+	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(f.path, []byte(base64.StdEncoding.EncodeToString(key)), 0o600)
+}
+
+func (f *fileMachineKeyStore) DeleteKey() error {
+	if f.path == "" {
+		return nil
+	}
+	return os.Remove(f.path)
+}
+
+func (f *fileMachineKeyStore) Exists() bool {
+	if f.path == "" {
+		return false
+	}
+	_, err := os.Stat(f.path)
+	return err == nil
+}
+
 // Vault manages encrypted SQLite storage for hosts, snippets, MCP tokens, and audit logs.
 type Vault struct {
 	mu             sync.RWMutex
 	db             *sql.DB
 	machineKeyPath string
+	keyStore       MachineKeyStore
 	dek            []byte
 }
 
@@ -59,12 +109,22 @@ func Open(dbPath string, machineKeyPath string) (*Vault, error) {
 	v := &Vault{
 		db:             db,
 		machineKeyPath: machineKeyPath,
+		keyStore:       &fileMachineKeyStore{path: machineKeyPath},
 	}
 	if err := v.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return v, nil
+}
+
+// SetMachineKeyStore overrides the auto-unlock key storage backend (e.g. Windows DPAPI or Android Keystore).
+func (v *Vault) SetMachineKeyStore(ks MachineKeyStore) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if ks != nil {
+		v.keyStore = ks
+	}
 }
 
 func (v *Vault) migrate() error {
@@ -174,10 +234,8 @@ func (v *Vault) Status() VaultStatus {
 
 	_, initOK, _ := v.getMetaLocked(metaWrappedDEK)
 	_, autoOK, _ := v.getMetaLocked(metaMachineWrappedDEK)
-	if autoOK && v.machineKeyPath != "" {
-		if _, err := os.Stat(v.machineKeyPath); err != nil {
-			autoOK = false
-		}
+	if autoOK && (v.keyStore == nil || !v.keyStore.Exists()) {
+		autoOK = false
 	}
 	return VaultStatus{
 		Initialized:       initOK,
@@ -359,7 +417,7 @@ func (v *Vault) ChangeMasterPassword(oldPwd, newPwd string) error {
 	return nil
 }
 
-// EnableAutoUnlock toggles machine-key auto-unlock (for unattended Linux/iStoreOS restarts).
+// EnableAutoUnlock toggles machine-key auto-unlock (0600 file, Windows DPAPI, or Android Keystore).
 func (v *Vault) EnableAutoUnlock(enable bool) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -367,11 +425,11 @@ func (v *Vault) EnableAutoUnlock(enable bool) error {
 	if len(v.dek) == 0 {
 		return ErrVaultLocked
 	}
-	if v.machineKeyPath == "" {
-		return errors.New("machine key path is not configured")
+	if v.keyStore == nil {
+		return errors.New("machine key store is not configured")
 	}
 	if !enable {
-		_ = os.Remove(v.machineKeyPath)
+		_ = v.keyStore.DeleteKey()
 		return v.deleteMetaLocked(metaMachineWrappedDEK)
 	}
 
@@ -385,10 +443,7 @@ func (v *Vault) EnableAutoUnlock(enable bool) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(v.machineKeyPath), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(v.machineKeyPath, []byte(base64.StdEncoding.EncodeToString(mKey)), 0o600); err != nil {
+	if err := v.keyStore.WriteKey(mKey); err != nil {
 		return fmt.Errorf("write machine key: %w", err)
 	}
 	return v.setMetaLocked(metaMachineWrappedDEK, wrapped)
@@ -402,20 +457,16 @@ func (v *Vault) TryAutoUnlock() (bool, error) {
 	if len(v.dek) > 0 {
 		return true, nil
 	}
-	if v.machineKeyPath == "" {
+	if v.keyStore == nil || !v.keyStore.Exists() {
 		return false, nil
 	}
 	wrapped, ok, err := v.getMetaLocked(metaMachineWrappedDEK)
 	if err != nil || !ok {
 		return false, err
 	}
-	raw, err := os.ReadFile(v.machineKeyPath)
+	mKey, err := v.keyStore.ReadKey()
 	if err != nil {
 		return false, nil
-	}
-	mKey, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-	if err != nil {
-		return false, err
 	}
 	defer zeroBytes(mKey)
 

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "cc-ssh",
+  "outputfilename": "cc-ssh",
+  "frontend:install": "",
+  "frontend:build": "",
+  "frontend:dev:watcher": "",
+  "frontend:dev:serverUrl": "",
+  "wailsjsdir": "./frontend",
+  "assetdir": "frontend",
+  "author": {
+    "name": "cc-ssh",
+    "email": "cc-ssh@users.noreply.github.com"
+  }
+}

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>cc-ssh</title>
+    <style>
+      html, body {
+        height: 100%;
+        margin: 0;
+        font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #f8fafc;
+        color: #334155;
+      }
+      @media (prefers-color-scheme: dark) {
+        html, body {
+          background: #020617;
+          color: #cbd5e1;
+        }
+      }
+      .box {
+        text-align: center;
+        font-size: 14px;
+      }
+      .err {
+        margin-top: 10px;
+        color: #ef4444;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="box">
+      <div id="msg">正在启动 cc-ssh 核心引擎...</div>
+      <div id="err" class="err"></div>
+    </div>
+    <script>
+      async function boot() {
+        for (let i = 0; i < 40; i++) {
+          if (window.go && window.go.main && window.go.main.DesktopApp) {
+            try {
+              const url = await window.go.main.DesktopApp.GetServerURL();
+              if (url) {
+                window.location.replace(url);
+                return;
+              }
+            } catch (e) {
+              document.getElementById('err').textContent = String(e);
+              return;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        document.getElementById('err').textContent = '核心服务启动超时，请检查端口配置或重启程序。';
+      }
+      boot();
+    </script>
+  </body>
+</html>

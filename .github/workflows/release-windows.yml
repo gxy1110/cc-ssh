@@ -1,0 +1,101 @@
+name: Release Windows Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version label (e.g. v0.1.0)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Wails Desktop & CLI (amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Build WebUI and embed into core
+        working-directory: web
+        shell: pwsh
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm run build
+          New-Item -ItemType Directory -Force -Path ../core/webembed/dist | Out-Null
+          Copy-Item -Recurse -Force dist/* ../core/webembed/dist/
+
+      - name: Tidy core & desktop modules
+        shell: pwsh
+        run: |
+          cd core; go mod tidy; cd ..
+          cd desktop; go mod tidy; cd ..
+
+      - name: Install Wails v2 CLI
+        shell: pwsh
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.1
+          $goBin = (go env GOPATH) + "\bin"
+          echo $goBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build Windows Wails Desktop App & Standalone CLI
+        env:
+          CGO_ENABLED: '1'
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}") {
+            $ver = "${{ inputs.tag }}"
+          }
+          New-Item -ItemType Directory -Force -Path release/cc-ssh-windows-amd64 | Out-Null
+
+          # 1. Build Wails GUI app (includes WebView2, DPAPI key protection, System Tray)
+          cd desktop
+          wails build -s -platform windows/amd64 -ldflags "-s -w -X main.version=$ver"
+          Copy-Item build/bin/cc-ssh.exe ../release/cc-ssh-windows-amd64/cc-ssh.exe
+          cd ..
+
+          # 2. Build standalone Windows CLI (for `cc-ssh-cli mcp bridge`)
+          cd core
+          $env:CGO_ENABLED = '0'
+          go build -trimpath -ldflags "-s -w -X main.version=$ver" -o ../release/cc-ssh-windows-amd64/cc-ssh-cli.exe ./cmd/cc-ssh
+          cd ..
+
+          Copy-Item desktop/README.md release/cc-ssh-windows-amd64/README.md
+          Compress-Archive -Path release/cc-ssh-windows-amd64/* -DestinationPath release/cc-ssh-windows-amd64.zip -Force
+          Copy-Item release/cc-ssh-windows-amd64/cc-ssh.exe release/cc-ssh-windows-amd64.exe
+          Get-ChildItem release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-amd64
+          path: |
+            release/cc-ssh-windows-amd64.zip
+            release/cc-ssh-windows-amd64.exe
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/cc-ssh-windows-amd64.zip
+            release/cc-ssh-windows-amd64.exe
+          generate_release_notes: true
