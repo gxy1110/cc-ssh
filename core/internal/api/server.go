@@ -153,6 +153,12 @@ func (s *Server) Handler() http.Handler {
 // --- Session Auth ---
 
 func (s *Server) createSession(w http.ResponseWriter) {
+	http.SetCookie(w, s.NewSessionCookie())
+}
+
+// NewSessionCookie is called only after login or an in-process device unlock.
+// Never expose an HTTP route that exchanges an unlocked vault for a login.
+func (s *Server) NewSessionCookie() *http.Cookie {
 	b := make([]byte, 32)
 	_, _ = rand.Read(b)
 	token := hex.EncodeToString(b)
@@ -164,14 +170,14 @@ func (s *Server) createSession(w http.ResponseWriter) {
 	}
 	s.mu.Unlock()
 
-	http.SetCookie(w, &http.Cookie{
+	return &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   86400,
-	})
+	}
 }
 
 func (s *Server) isAuthenticated(r *http.Request) bool {
@@ -347,6 +353,19 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveHost(w http.ResponseWriter, r *http.Request) {
 	var in vault.SaveHostInput
+	if id := r.PathValue("id"); id != "" {
+		// PUT clients with a reduced editor must not clear omitted settings.
+		old, err := s.vault.GetHostByID(id)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "host not found")
+			return
+		}
+		in = vault.SaveHostInput{Alias: old.Alias, Group: old.Group, Tags: old.Tags,
+			Description: old.Description, AIEnabled: old.AIEnabled, Address: old.Address,
+			Port: old.Port, Username: old.Username, AuthType: old.AuthType,
+			JumpHostID: old.JumpHostID, ProxyType: old.ProxyType, ProxyAddr: old.ProxyAddr,
+			ProxyUser: old.ProxyUser, KeepAliveSec: old.KeepAliveSec}
+	}
 	if err := decodeJSON(r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid host payload")
 		return
@@ -572,7 +591,7 @@ func (s *Server) handleSFTPRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "path is required")
 		return
 	}
-	data, total, truncated, err := s.sftp.ReadFile(r.Context(), hostID, filePath, 0, 2*1024*1024)
+	data, total, truncated, err := s.sftp.ReadFile(r.Context(), hostID, filePath, 0, sftp.EditorLimit)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
@@ -596,7 +615,7 @@ func (s *Server) handleSFTPWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "path and content are required")
 		return
 	}
-	if err := s.sftp.WriteFile(r.Context(), hostID, body.Path, []byte(body.Content), body.Backup); err != nil {
+	if err := s.sftp.SaveEditorFile(r.Context(), hostID, body.Path, []byte(body.Content), body.Backup); err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -672,6 +691,25 @@ func (s *Server) handleSFTPRemove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// Once bytes have been sent, abort an incomplete transfer rather than report success.
+type downloadWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (d *downloadWriter) Write(data []byte) (int, error) {
+	d.started = true
+	return d.ResponseWriter.Write(data)
+}
+
+func (d *downloadWriter) fail(err error) {
+	if d.started {
+		panic(http.ErrAbortHandler)
+	}
+	d.Header().Del("Content-Disposition")
+	writeErr(d.ResponseWriter, http.StatusBadGateway, err.Error())
+}
+
 func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("host_id")
 	target := r.URL.Query().Get("path")
@@ -682,9 +720,9 @@ func (s *Server) handleSFTPDownload(w http.ResponseWriter, r *http.Request) {
 	filename := path.Base(target)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
-	if _, _, err := s.sftp.DownloadStream(r.Context(), hostID, target, w); err != nil {
-		// Headers may already be written; best-effort error.
-		return
+	stream := &downloadWriter{ResponseWriter: w}
+	if _, _, err := s.sftp.DownloadStream(r.Context(), hostID, target, stream); err != nil {
+		stream.fail(err)
 	}
 }
 
@@ -763,8 +801,9 @@ func (s *Server) handleSFTPDownloadZip(w http.ResponseWriter, r *http.Request) {
 	filename := fmt.Sprintf("cc-ssh-files-%s.zip", time.Now().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
-	if err := s.sftp.DownloadZipStream(r.Context(), hostID, body.Paths, w); err != nil {
-		return
+	stream := &downloadWriter{ResponseWriter: w}
+	if err := s.sftp.DownloadZipStream(r.Context(), hostID, body.Paths, stream); err != nil {
+		stream.fail(err)
 	}
 }
 

@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import React, { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -8,7 +9,7 @@ import { api, wsUrl } from '../api';
 import type { SessionInfo } from '../types';
 
 export interface TerminalCommandBus {
-  send: (text: string) => void;
+  send: (text: string) => boolean;
   focus: () => void;
 }
 
@@ -16,6 +17,11 @@ interface Props {
   session: SessionInfo;
   dark: boolean;
   active: boolean;
+  visible: boolean;
+  touch: boolean;
+  fontSize: number;
+  tools: HTMLDivElement | null;
+  shortcuts: string[];
   onSessionChange: (updated: SessionInfo) => void;
   onClosed: (sessionId: string) => void;
   registerBus?: (sessionId: string, bus: TerminalCommandBus | null) => void;
@@ -67,7 +73,7 @@ const LIGHT_THEME = {
   brightWhite: '#f8fafc',
 };
 
-const QUICK_KEYS = [
+export const QUICK_KEYS = [
   { label: 'ESC', seq: '\x1b' },
   { label: 'TAB', seq: '\t' },
   { label: 'Ctrl+C', seq: '\x03' },
@@ -80,30 +86,48 @@ const QUICK_KEYS = [
   { label: '→', seq: '\x1b[C' },
   { label: '|', seq: '|' },
   { label: '/', seq: '/' },
+  { label: '-', seq: '-' },
+  { label: 'Ctrl+R', seq: '\\x12' },
+  { label: 'Ctrl+A', seq: '\\x01' },
+  { label: 'Ctrl+E', seq: '\\x05' },
 ];
 
 export const TerminalPane: React.FC<Props> = ({
   session,
   dark,
   active,
+  visible,
+  touch,
+  fontSize,
+  tools,
+  shortcuts,
   onSessionChange,
   onClosed,
   registerBus,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
+  const [reconnect, setReconnect] = useState(0);
   const [meta, setMeta] = useState<SessionInfo>(session);
   const [connected, setConnected] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [showQuickKeys, setShowQuickKeys] = useState(false);
+  const [showQuickKeys, setShowQuickKeys] = useState(touch && localStorage.getItem('ssh-show-keys') !== 'hide');
+  const [expandedKeys, setExpandedKeys] = useState(false);
+  useEffect(() => {
+    setShowQuickKeys(touch && localStorage.getItem('ssh-show-keys') !== 'hide');
+  }, [touch]);
 
   const isAI = meta.owner_type === 'ai';
   const isWatchOnly = isAI && !meta.taken_over_by;
+  const writable = useRef(false);
+  const showing = useRef(false);
+  const fitNow = useRef<() => void>(() => {});
+  writable.current = !isWatchOnly && !meta.closed;
+  showing.current = visible;
 
   useEffect(() => {
     setMeta(session);
@@ -116,24 +140,21 @@ export const TerminalPane: React.FC<Props> = ({
   }, [dark]);
 
   useEffect(() => {
-    if (active) {
-      requestAnimationFrame(() => {
-        try {
-          fitRef.current?.fit();
-          termRef.current?.focus();
-        } catch {
-          // ignore
-        }
-      });
-    }
-  }, [active]);
+    if (termRef.current) termRef.current.options.fontSize = fontSize;
+    if (!visible) return;
+    const id = requestAnimationFrame(() => {
+      fitNow.current();
+      if (active && !touch) termRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [active, visible, touch, fontSize, isWatchOnly]);
 
   useEffect(() => {
     if (!containerRef.current) return;
 
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 13.5,
+      fontSize,
       lineHeight: 1.25,
       fontFamily: "'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
       theme: dark ? DARK_THEME : LIGHT_THEME,
@@ -146,95 +167,108 @@ export const TerminalPane: React.FC<Props> = ({
     term.loadAddon(webLinks);
     term.loadAddon(searchAddon);
     term.open(containerRef.current);
-    fitAddon.fit();
 
     termRef.current = term;
-    fitRef.current = fitAddon;
     searchRef.current = searchAddon;
 
-    const ws = new WebSocket(wsUrl(`/api/ws/terminal/${encodeURIComponent(session.id)}`));
-    ws.binaryType = 'arraybuffer';
-    wsRef.current = ws;
-
-    const sendResize = () => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-      }
-    };
-
-    ws.onopen = () => {
-      setConnected(true);
+    let disposed = false;
+    let ended = session.closed;
+    let attempt = 0;
+    let timer = 0;
+    let frame = 0;
+    let size = '';
+    const container = containerRef.current;
+    const fit = () => {
+      if (disposed || !showing.current || container.clientWidth < 48 || container.clientHeight < 30) return;
       fitAddon.fit();
-      sendResize();
-    };
-
-    ws.onmessage = (ev) => {
-      if (ev.data instanceof ArrayBuffer) {
-        term.write(new Uint8Array(ev.data));
-        return;
+      const ws = wsRef.current;
+      const next = term.cols + 'x' + term.rows;
+      if (ws?.readyState === WebSocket.OPEN && size !== next && writable.current) {
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+        size = next;
       }
+    };
+    fitNow.current = fit;
+    const scheduleFit = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(fit);
+    };
+    const input = (data: string) => {
+      const ws = wsRef.current;
+      if (disposed || ended || !writable.current || ws?.readyState !== WebSocket.OPEN) return false;
       try {
-        const msg = JSON.parse(String(ev.data));
-        if (msg.type === 'meta' && msg.session) {
-          setMeta(msg.session);
-          onSessionChange(msg.session);
-        } else if (msg.type === 'closed') {
-          if (msg.session) {
+        ws.send(JSON.stringify({ type: 'input', data }));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const connect = () => {
+      if (disposed || ended) return;
+      const ws = new WebSocket(wsUrl('/api/ws/terminal/' + encodeURIComponent(session.id)));
+      ws.binaryType = 'arraybuffer';
+      wsRef.current = ws;
+      ws.onopen = () => {
+        if (disposed) return;
+        // Reattaching delivers the server's current scrollback. Never replay input.
+        if (attempt) term.reset();
+        attempt = 0;
+        size = '';
+        setConnected(true);
+        scheduleFit();
+      };
+      ws.onmessage = (ev) => {
+        if (disposed) return;
+        if (ev.data instanceof ArrayBuffer) {
+          term.write(new Uint8Array(ev.data));
+          return;
+        }
+        try {
+          const msg = JSON.parse(String(ev.data));
+          if ((msg.type === 'meta' || msg.type === 'closed') && msg.session) {
             setMeta(msg.session);
             onSessionChange(msg.session);
           }
-          term.writeln('\r\n\x1b[90m[会话已结束]\x1b[0m');
+          if (msg.type === 'closed') {
+            ended = true;
+            setConnected(false);
+            term.writeln('\r\n[会话已结束]');
+            ws.close();
+          }
+        } catch {
+          term.write(String(ev.data));
         }
-      } catch {
-        term.write(String(ev.data));
-      }
-    };
-
-    ws.onclose = () => {
-      setConnected(false);
-    };
-
-    const dataDisp = term.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'input', data }));
-      }
-    });
-
-    const ro = new ResizeObserver(() => {
-      try {
-        fitAddon.fit();
-        sendResize();
-      } catch {
-        // ignore
-      }
-    });
-    ro.observe(containerRef.current);
-
-    registerBus?.(session.id, {
-      send: (text: string) => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'input', data: text }));
+      };
+      ws.onclose = () => {
+        if (disposed) return;
+        setConnected(false);
+        if (!ended && attempt < 6) {
+          timer = window.setTimeout(connect, Math.min(1000 * 2 ** attempt++, 15000));
         }
-      },
-      focus: () => term.focus(),
-    });
-
+      };
+    };
+    connect();
+    const dataDisp = term.onData(input);
+    const ro = new ResizeObserver(scheduleFit);
+    ro.observe(container);
+    registerBus?.(session.id, { send: input, focus: () => term.focus() });
     return () => {
+      disposed = true;
+      clearTimeout(timer);
+      cancelAnimationFrame(frame);
       registerBus?.(session.id, null);
       ro.disconnect();
       dataDisp.dispose();
-      ws.close();
+      wsRef.current?.close();
       term.dispose();
       termRef.current = null;
-      fitRef.current = null;
       searchRef.current = null;
       wsRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.id]);
+  }, [session.id, reconnect]);
 
   const sendInput = (seq: string) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
+    if (writable.current && wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'input', data: seq }));
       termRef.current?.focus();
     }
@@ -258,12 +292,59 @@ export const TerminalPane: React.FC<Props> = ({
     onClosed(meta.id);
   };
 
+  const toolbar = (
+    <div
+      className={
+        touch
+          ? 'flex items-center'
+          : isAI
+            ? 'flex items-center justify-end px-2'
+            : 'absolute right-3 top-2 z-10 flex items-center gap-1 opacity-60 hover:opacity-100 transition'
+      }
+    >
+      {!connected && !meta.closed && (
+        <button className="text-xs px-2 shrink-0" onClick={() => setReconnect((x) => x + 1)}>
+          重连
+        </button>
+      )}
+      <button
+        onClick={() => {
+          if (!connected && !meta.closed) setReconnect((x) => x + 1);
+        }}
+        disabled={connected || meta.closed}
+        className={`status-indicator h-2 w-2 rounded-full mr-1 ${connected && !meta.closed ? 'bg-emerald-400' : 'bg-slate-500'}`}
+        aria-label={connected ? '已连接' : '重新连接'}
+        title={connected && !meta.closed ? '已连接' : '断开 · 点击重连'}
+      />
+      <button
+        onClick={() => setShowSearch((v) => !v)}
+        title="终端搜索"
+        className="p-1 rounded bg-slate-200/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-sky-500 cursor-pointer"
+      >
+        <Search className="w-3.5 h-3.5" />
+      </button>
+      <button
+        onClick={() => {
+          if (touch) localStorage.setItem('ssh-show-keys', showQuickKeys ? 'hide' : 'show');
+          setShowQuickKeys(!showQuickKeys);
+        }}
+        title="触控快捷按键栏"
+        className={`p-1 rounded bg-slate-200/80 dark:bg-slate-800/80 hover:text-sky-500 cursor-pointer ${
+          showQuickKeys ? 'text-sky-500' : 'text-slate-600 dark:text-slate-300'
+        }`}
+      >
+        <Keyboard className="w-3.5 h-3.5" />
+      </button>
+    </div>
+  );
+  const keys = shortcuts.flatMap((label) => QUICK_KEYS.filter((k) => k.label === label));
+
   return (
     <div className="h-full w-full flex flex-col min-h-0 bg-white dark:bg-[#090d16] relative">
       {/* AI Live Watch / Takeover Bar */}
       {isAI && (
         <div
-          className={`flex items-center justify-between gap-2 px-3 py-1.5 text-xs border-b ${
+          className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs border-b ${
             meta.taken_over_by
               ? 'bg-amber-500/15 border-amber-500/30 text-amber-600 dark:text-amber-300'
               : 'bg-sky-500/10 border-sky-500/25 text-sky-700 dark:text-sky-300'
@@ -307,30 +388,7 @@ export const TerminalPane: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Subtle Floating Utility Controls */}
-      <div className="absolute right-3 top-2 z-10 flex items-center gap-1 opacity-60 hover:opacity-100 transition">
-        <span
-          className={`h-2 w-2 rounded-full mr-1 ${connected && !meta.closed ? 'bg-emerald-400' : 'bg-slate-500'}`}
-          title={connected && !meta.closed ? '已连接' : '已断开'}
-        />
-        <button
-          onClick={() => setShowSearch((v) => !v)}
-          title="终端搜索"
-          className="p-1 rounded bg-slate-200/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:text-sky-500 cursor-pointer"
-        >
-          <Search className="w-3.5 h-3.5" />
-        </button>
-        <button
-          onClick={() => setShowQuickKeys((v) => !v)}
-          title="触控快捷按键栏"
-          className={`p-1 rounded bg-slate-200/80 dark:bg-slate-800/80 hover:text-sky-500 cursor-pointer ${
-            showQuickKeys ? 'text-sky-500' : 'text-slate-600 dark:text-slate-300'
-          }`}
-        >
-          <Keyboard className="w-3.5 h-3.5" />
-        </button>
-      </div>
-
+      {touch ? active && visible && tools && createPortal(toolbar, tools) : toolbar}
       {/* Inline Search Bar */}
       {showSearch && (
         <div className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-xs">
@@ -350,7 +408,7 @@ export const TerminalPane: React.FC<Props> = ({
               }
             }}
             placeholder="搜索终端缓冲内容（Enter 下一个 / Shift+Enter 上一个）"
-            className="flex-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-slate-900 dark:text-white focus:outline-none focus:border-sky-500"
+            className="min-w-0 flex-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded px-2 py-1 text-slate-900 dark:text-white focus:outline-none focus:border-sky-500"
           />
           <button
             onClick={() => searchRef.current?.findPrevious(searchQuery)}
@@ -364,7 +422,10 @@ export const TerminalPane: React.FC<Props> = ({
           >
             下一个
           </button>
-          <button onClick={() => setShowSearch(false)} className="p-1 text-slate-400 hover:text-slate-200 cursor-pointer">
+          <button
+            onClick={() => setShowSearch(false)}
+            className="p-1 text-slate-400 hover:text-slate-200 cursor-pointer"
+          >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -375,16 +436,29 @@ export const TerminalPane: React.FC<Props> = ({
 
       {/* Mobile / Touch Quick Keys Bar */}
       {showQuickKeys && !isWatchOnly && (
-        <div className="flex items-center gap-1 px-2 py-1.5 overflow-x-auto border-t border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 shrink-0">
-          {QUICK_KEYS.map((k) => (
+        <div className="terminal-keys flex items-center gap-1 px-2 py-1.5 overflow-x-auto border-t border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 shrink-0">
+          {(touch ? (expandedKeys ? keys : keys.slice(0, 5)) : QUICK_KEYS).map((k) => (
             <button
               key={k.label}
+              disabled={!connected || meta.closed}
+              onPointerDown={(e) => e.preventDefault()}
               onClick={() => sendInput(k.seq)}
               className="px-2.5 py-1 rounded bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[11px] font-mono text-slate-700 dark:text-slate-200 hover:border-sky-500 shrink-0 cursor-pointer"
             >
               {k.label}
             </button>
           ))}
+          {touch && keys.length > 5 && (
+            <button
+              className="text-sky-600"
+              aria-label="展开快捷键"
+              aria-expanded={expandedKeys}
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => setExpandedKeys((v) => !v)}
+            >
+              {expandedKeys ? '收起' : '•••'}
+            </button>
+          )}
         </div>
       )}
     </div>

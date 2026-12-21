@@ -13,7 +13,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import java.util.concurrent.TimeUnit
 
 data class AuthStatusDto(
@@ -37,6 +39,17 @@ data class HostDto(
     val authType: String,
     val hasPassword: Boolean,
     val hasPrivateKey: Boolean,
+    val advanced: HostOptions,
+)
+
+data class HostOptions(
+    val jump: String = "",
+    val proxy: String = "",
+    val proxyAddr: String = "",
+    val proxyUser: String = "",
+    val keepAlive: Int = 30,
+    val proxyPassword: String = "",
+    val passphrase: String = "",
 )
 
 data class SessionDto(
@@ -72,31 +85,74 @@ data class AuditDto(
     val durationMs: Long,
 )
 
-class CoreClient(baseUrl: String) {
+class CoreClient(
+    baseUrl: String,
+    startupCookie: String = "",
+    private val remoteSession: AndroidKeyStoreBridge? = null,
+) {
     val baseUrl: String = baseUrl.trimEnd('/')
+    private val origin = this.baseUrl.toHttpUrl()
     private val jsonType = "application/json; charset=utf-8".toMediaType()
-    private val cookieStore = ConcurrentHashMap<String, MutableList<Cookie>>()
-
+    @Volatile private var session: Cookie? = Cookie.parse(origin, startupCookie)
+    // No password is persisted. A remote cookie is bound to the exact configured origin.
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(false)
         .cookieJar(object : CookieJar {
             override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                cookieStore[url.host] = cookies.toMutableList()
-                // Sync HttpOnly session cookie into Android WebView so embedded xterm.js terminal is authenticated.
-                runCatching {
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(true)
-                    cookies.forEach { c -> cm.setCookie(this@CoreClient.baseUrl, c.toString()) }
-                    cm.flush()
+                val c = cookies.firstOrNull { it.name == "cc_ssh_session" } ?: return
+                session = c.takeIf { it.value.isNotEmpty() && it.matches(origin) }
+                if (remoteSession != null) {
+                    try {
+                        if (session == null) remoteSession.deleteKey()
+                        else remoteSession.writeKey(c.toString().toByteArray())
+                    } catch (_: Exception) { remoteSession.deleteKey() }
                 }
             }
 
-            override fun loadForRequest(url: HttpUrl): List<Cookie> {
-                return cookieStore[url.host] ?: emptyList()
+            override fun loadForRequest(url: HttpUrl): List<Cookie> =
+                listOfNotNull(session?.takeIf { it.matches(url) && it.expiresAt > System.currentTimeMillis() })
+        }).build()
+
+    suspend fun syncWebSession() = withContext(Dispatchers.Main) {
+        val cookie = session ?: error("该会话已过期，请重新解锁")
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        val ok = suspendCoroutine<Boolean> { result ->
+            cm.setCookie(baseUrl, "cc_ssh_session=" + cookie.value + "; Path=/; HttpOnly; SameSite=Lax" +
+                (if (origin.isHttps) "; Secure" else "")) { accepted -> result.resume(accepted) }
+        }
+        check(ok) { "终端会话同步失败" }
+    }
+
+    suspend fun saveDownload(host: String, paths: List<String>, archive: Boolean, open: () -> java.io.OutputStream) =
+        withContext(Dispatchers.IO) {
+            require(paths.isNotEmpty() && host.isNotBlank() && host != "." && host != "..")
+            val endpoint = origin.newBuilder().addPathSegment("api").addPathSegment("sftp").addPathSegment(host)
+            val req = Request.Builder()
+            if (archive) {
+                val json = JSONObject().put("paths", JSONArray(paths)).toString()
+                req.url(endpoint.addPathSegment("download-zip").build()).post(json.toRequestBody(jsonType))
+            } else {
+                req.url(endpoint.addPathSegment("download").addQueryParameter("path", paths.single()).build())
             }
-        })
-        .build()
+            client.newCall(req.build()).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("HTTP " + response.code)
+                val body = response.body ?: throw IOException("未收到文件")
+                open().use { output -> body.byteStream().copyTo(output) }
+            }
+        }
+
+    suspend fun connect(hostId: String): String =
+        callJson("POST", "/api/sessions", JSONObject().put("host_id", hostId).put("cols", 48).put("rows", 24))
+            .getJSONObject("session").getString("id")
+
+    suspend fun testHost(id: String): String {
+        val data = callJson("POST", "/api/hosts/$id/test")
+        check(data.optBoolean("ok")) { data.optString("error", "连接失败") }
+        return "在线 · " + data.optLong("latency_ms") + " ms"
+    }
 
     private suspend fun callJson(method: String, path: String, body: JSONObject? = null): JSONObject =
         withContext(Dispatchers.IO) {
@@ -163,6 +219,8 @@ class CoreClient(baseUrl: String) {
                         authType = o.optString("auth_type", "password"),
                         hasPassword = o.optBoolean("has_password"),
                         hasPrivateKey = o.optBoolean("has_private_key"),
+                        advanced = HostOptions(o.optString("jump_host_id"), o.optString("proxy_type"),
+                            o.optString("proxy_addr"), o.optString("proxy_user"), o.optInt("keep_alive_sec", 30)),
                     ),
                 )
             }
@@ -182,6 +240,7 @@ class CoreClient(baseUrl: String) {
         authType: String,
         password: String,
         privateKey: String,
+        options: HostOptions,
     ) {
         val body = JSONObject()
             .put("alias", alias)
@@ -197,7 +256,15 @@ class CoreClient(baseUrl: String) {
             .put("update_password", id.isNullOrBlank() || password.isNotEmpty())
             .put("private_key", privateKey)
             .put("update_private_key", id.isNullOrBlank() || privateKey.isNotEmpty())
-            .put("keep_alive_sec", 30)
+            .put("keep_alive_sec", options.keepAlive)
+            .put("jump_host_id", options.jump)
+            .put("proxy_type", options.proxy)
+            .put("proxy_addr", options.proxyAddr)
+            .put("proxy_user", options.proxyUser)
+            .put("proxy_pass", options.proxyPassword)
+            .put("update_proxy_pass", options.proxyPassword.isNotEmpty())
+            .put("passphrase", options.passphrase)
+            .put("update_passphrase", options.passphrase.isNotEmpty())
         if (id.isNullOrBlank()) {
             callJson("POST", "/api/hosts", body)
         } else {
@@ -250,13 +317,14 @@ class CoreClient(baseUrl: String) {
         }
     }
 
-    suspend fun createToken(name: String): String {
+    suspend fun createToken(name: String, aliases: String, tags: String, tools: String, days: Int): String {
+        fun items(value: String) = JSONArray(value.split(",", "，").map { it.trim() }.filter { it.isNotBlank() })
         val body = JSONObject()
             .put("name", name)
-            .put("allowed_aliases", JSONArray())
-            .put("allowed_tags", JSONArray())
-            .put("allowed_tools", JSONArray())
-            .put("expires_in_days", 0)
+            .put("allowed_aliases", items(aliases))
+            .put("allowed_tags", items(tags))
+            .put("allowed_tools", items(tools))
+            .put("expires_in_days", days)
         return callJson("POST", "/api/mcp/tokens", body).optString("raw_token")
     }
 

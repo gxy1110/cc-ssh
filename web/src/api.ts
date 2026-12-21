@@ -20,6 +20,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
+  if (res.status === 401 && !url.startsWith('/api/auth/')) window.dispatchEvent(new Event('ssh-locked'));
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try {
@@ -110,6 +111,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ paths }),
     });
+    if (res.status === 401) window.dispatchEvent(new Event('ssh-locked'));
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
       throw new Error(err.error || 'download zip failed');
@@ -167,6 +169,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password }),
     });
+    if (res.status === 401) window.dispatchEvent(new Event('ssh-locked'));
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
       throw new Error(err.error || 'export failed');

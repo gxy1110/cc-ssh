@@ -1,6 +1,13 @@
 package sftp
 
-import "testing"
+import (
+	"bytes"
+	pkgsftp "github.com/pkg/sftp"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestDetectContentType(t *testing.T) {
 	cases := []struct {
@@ -21,4 +28,43 @@ func TestDetectContentType(t *testing.T) {
 			t.Errorf("detectContentType(%q) = %q, want %q", tc.name, got, tc.want)
 		}
 	}
+}
+
+func TestEditorNeverTruncatesPreview(t *testing.T) {
+	dir := t.TempDir()
+	conn, peer := net.Pipe()
+	server, err := pkgsftp.NewServer(peer, pkgsftp.WithServerWorkingDirectory(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { defer server.Close(); _ = server.Serve() }()
+	client, err := pkgsftp.NewClientPipe(conn, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	file := filepath.Join(dir, "file")
+	put := func(content []byte) {
+		if err := os.WriteFile(file, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(name string, want []byte) {
+		got, err := os.ReadFile(name)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("unexpected contents for %s: %v", name, err)
+		}
+	}
+	large := make([]byte, EditorLimit+1)
+	put(large)
+	if err := saveEditorFile(client, "file", []byte("partial"), true); err == nil {
+		t.Fatal("accepted a preview")
+	}
+	check(file, large)
+	put([]byte("original"))
+	if err := saveEditorFile(client, "file", []byte("updated"), true); err != nil {
+		t.Fatal(err)
+	}
+	check(file, []byte("updated"))
+	check(file+".bak", []byte("original"))
 }

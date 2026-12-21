@@ -3,7 +3,7 @@
     <string name="app_name">cc-ssh</string>
     <string name="nav_hosts">主机</string>
     <string name="nav_terminal">终端</string>
-    <string name="nav_mcp">MCP</string>
+    <string name="nav_files">文件</string>
     <string name="nav_settings">设置</string>
     <string name="back">返回</string>
     <string name="clear">清除</string>

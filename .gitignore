@@ -3,6 +3,7 @@
 /dist/
 *.exe
 *.aar
+/android/app/libs/*-sources.jar
 *.apk
 *.aab
 *.db
@@ -19,6 +20,13 @@ web/dist/
 core/webembed/dist/*
 !core/webembed/dist/.gitkeep
 !core/webembed/dist/index.html
+
+# Android build outputs
+/android/.gradle/
+/android/.kotlin/
+/android/**/build/
+/android/local.properties
+/android/**/.cxx/
 
 # IDE / OS
 .DS_Store

@@ -10,6 +10,7 @@ import {
   FolderPlus,
   Upload,
   Download,
+  Ellipsis,
   Pencil,
   Trash2,
   Shield,
@@ -19,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { embedded } from './MobileWorkspace';
 import type { FileEntry } from '../types';
 
 interface Props {
@@ -30,12 +32,52 @@ interface Props {
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif']);
 const BINARY_EXTS = new Set([
-  'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar',
-  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
-  'mp4', 'mkv', 'avi', 'mov', 'webm', 'mp3', 'wav', 'flac', 'ogg',
-  'exe', 'dll', 'so', 'dylib', 'bin', 'dmg', 'iso', 'apk', 'aab', 'aar',
-  'woff', 'woff2', 'ttf', 'otf', 'eot',
-  'db', 'sqlite', 'sqlite3', 'jar', 'class', 'pyc', 'wasm',
+  'zip',
+  'tar',
+  'gz',
+  'tgz',
+  'bz2',
+  'xz',
+  '7z',
+  'rar',
+  'pdf',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'ppt',
+  'pptx',
+  'mp4',
+  'mkv',
+  'avi',
+  'mov',
+  'webm',
+  'mp3',
+  'wav',
+  'flac',
+  'ogg',
+  'exe',
+  'dll',
+  'so',
+  'dylib',
+  'bin',
+  'dmg',
+  'iso',
+  'apk',
+  'aab',
+  'aar',
+  'woff',
+  'woff2',
+  'ttf',
+  'otf',
+  'eot',
+  'db',
+  'sqlite',
+  'sqlite3',
+  'jar',
+  'class',
+  'pyc',
+  'wasm',
 ]);
 
 function fileExt(name: string): string {
@@ -74,12 +116,22 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
   const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [actionsFor, setActionsFor] = useState<string | null>(null);
+  const touchTimer = useRef(0);
+  const held = useRef(false);
+  const compact = window.innerWidth < 1024 || new URLSearchParams(location.search).get('embedded') === 'android';
+  const currentHost = useRef(hostId);
+  currentHost.current = hostId;
   const reqSeqRef = useRef(0);
   const hostLastPathRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => () => clearTimeout(touchTimer.current), []);
 
   const imageEntries = useMemo(() => entries.filter(isImageEntry), [entries]);
 
   const loadDir = async (targetHostId: string, dirPath: string) => {
+    if (targetHostId !== currentHost.current) return;
+    setActionsFor(null);
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setError('');
@@ -102,6 +154,7 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
 
   useEffect(() => {
     // Immediately clear previous host's directory listing so switching tabs never shows stale files.
+    clearTimeout(touchTimer.current);
     reqSeqRef.current++;
     setEntries([]);
     setSelectedPaths(new Set());
@@ -179,7 +232,8 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
       return;
     }
     if (isPdfEntry(entry)) {
-      window.open(api.sftpPreviewUrl(hostId, entry.path), '_blank', 'noopener');
+      if (embedded) window.location.href = api.sftpDownloadUrl(hostId, entry.path);
+      else window.open(api.sftpPreviewUrl(hostId, entry.path), '_blank', 'noopener');
       return;
     }
     if (isBinaryEntry(entry)) {
@@ -267,6 +321,12 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
       window.location.href = api.sftpDownloadUrl(hostId, selectedEntries[0].path);
       return;
     }
+    if (embedded) {
+      // Android intercepts this navigation and streams the POST response into the selected document.
+      const query = selectedEntries.map((entry) => 'path=' + encodeURIComponent(entry.path)).join('&');
+      window.location.href = '/api/sftp/' + encodeURIComponent(hostId) + '/download-zip?' + query;
+      return;
+    }
     setBatchBusy(true);
     setError('');
     try {
@@ -347,7 +407,7 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
       }}
     >
       {/* Toolbar */}
-      <div className="flex items-center gap-1.5 px-2.5 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 shrink-0">
+      <div className="sftp-toolbar flex items-center gap-1.5 px-2.5 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 shrink-0">
         {hostAlias && (
           <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-400 font-mono text-[11px] font-semibold shrink-0">
             {hostAlias}
@@ -421,7 +481,9 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
           <div className="flex items-center gap-2 text-sky-700 dark:text-sky-300 font-medium">
             <CheckSquare className="w-3.5 h-3.5" />
             <span>已选 {selectedPaths.size} 项</span>
-            <span className="hidden sm:inline text-[11px] text-slate-500 font-normal">（支持 Ctrl 多选 / Shift 连选）</span>
+            <span className="hidden sm:inline text-[11px] text-slate-500 font-normal">
+              （支持 Ctrl 多选 / Shift 连选）
+            </span>
           </div>
           <div className="flex items-center gap-1.5">
             <button
@@ -463,7 +525,7 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
 
       {/* File Table */}
       <div className="flex-1 min-h-0 overflow-y-auto select-none">
-        <table className="w-full text-left border-collapse">
+        <table className="sftp-entries w-full text-left border-collapse">
           <thead className="sticky top-0 bg-slate-100/95 dark:bg-slate-900/95 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800 z-10">
             <tr>
               <th className="py-1.5 pl-3 pr-1 w-8">
@@ -494,12 +556,34 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
               return (
                 <tr
                   key={e.path}
-                  onClick={(ev) => handleRowClick(ev, e, idx)}
-                  onDoubleClick={() => openEntry(e)}
+                  onPointerDown={(event) => {
+                    held.current = false;
+                    clearTimeout(touchTimer.current);
+                    if (
+                      !compact ||
+                      event.pointerType === 'mouse' ||
+                      (event.target as Element).closest('a,input,button')
+                    )
+                      return;
+                    touchTimer.current = window.setTimeout(() => {
+                      held.current = true;
+                      toggleOne(e.path, idx);
+                    }, 500);
+                  }}
+                  onPointerCancel={() => clearTimeout(touchTimer.current)}
+                  onPointerUp={() => clearTimeout(touchTimer.current)}
+                  onPointerLeave={() => clearTimeout(touchTimer.current)}
+                  onClick={(ev) => {
+                    if (held.current) return;
+                    if (!compact) handleRowClick(ev, e, idx);
+                    else if (selectedPaths.size) toggleOne(e.path, idx);
+                    else openEntry(e);
+                  }}
+                  onDoubleClick={() => {
+                    if (!compact) openEntry(e);
+                  }}
                   className={`group cursor-pointer transition-colors ${
-                    selected
-                      ? 'bg-sky-500/15 hover:bg-sky-500/20'
-                      : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/40'
+                    selected ? 'bg-sky-500/15 hover:bg-sky-500/20' : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/40'
                   }`}
                 >
                   <td
@@ -535,8 +619,19 @@ export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile, onPr
                   <td className="py-1.5 px-2 font-mono text-slate-500 hidden sm:table-cell">
                     {new Date(e.mod_time * 1000).toLocaleString()}
                   </td>
-                  <td className="py-1.5 px-3 text-right">
-                    <div className="inline-flex items-center gap-1 opacity-75 group-hover:opacity-100">
+                  <td className="file-action-cell py-1.5 px-3 text-right">
+                    <button
+                      className="file-action-toggle"
+                      aria-label={'更多操作 ' + e.name}
+                      aria-expanded={actionsFor === e.path}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setActionsFor(actionsFor === e.path ? null : e.path);
+                      }}
+                    >
+                      <Ellipsis size={19} />
+                    </button>
+                    <div className="file-actions inline-flex items-center gap-1 opacity-75 group-hover:opacity-100">
                       {!e.is_dir && isImg && (
                         <button
                           onClick={(ev) => {

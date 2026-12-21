@@ -24,6 +24,8 @@ import com.ccssh.android.core.AuditDto
 import com.ccssh.android.core.AuthStatusDto
 import com.ccssh.android.core.CoreClient
 import com.ccssh.android.core.HostDto
+import com.ccssh.android.core.HostOptions
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.ccssh.android.core.SessionDto
 import com.ccssh.android.core.TokenDto
 import com.ccssh.android.data.AppSettings
@@ -65,28 +67,28 @@ fun VaultLockScreen(
     errorMessage: String?,
     settings: AppSettings,
     onChangeSettings: ((AppSettings) -> AppSettings) -> Unit,
-    onUnlock: suspend (password: String, isSetup: Boolean) -> Unit,
+    onUnlock: suspend (password: String, isSetup: Boolean, rememberDevice: Boolean) -> Unit,
     onRetryConnect: () -> Unit,
 ) {
     val colors = dkColors()
     val scope = rememberCoroutineScope()
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
-    var remoteDraft by remember(settings.remoteUrl) { mutableStateOf(settings.remoteUrl) }
     var busy by remember { mutableStateOf(false) }
     var localErr by remember { mutableStateOf<String?>(null) }
 
+    var auto by remember(settings.rememberDevice) { mutableStateOf(settings.rememberDevice) }
     val isSetup = status != null && !status.initialized
 
     DkScreen(
         title = "cc-ssh",
-        subtitle = "加密 SSH 终端 & 零凭证暴露 MCP 网关",
+        subtitle = "SSH 终端与文件管理",
         captureBackdrop = false,
     ) {
         DkCard {
             DkText(
                 text = if (status == null) {
-                    "正在连接核心引擎"
+                    "正在打开 SSH 主机库"
                 } else if (isSetup) {
                     "初始化加密凭证库"
                 } else {
@@ -98,9 +100,9 @@ fun VaultLockScreen(
             Spacer(Modifier.height(DkSpacing.xs))
             DkText(
                 text = if (isSetup) {
-                    "设置至少 6 位主密码以初始化 AES-256-GCM 加密库。所有主机 IP、账号、密码和私钥均以密文落盘，绝不暴露给 AI。"
+                    "首次使用，请设置至少 6 位主密码保护 SSH 凭据。请妥善保管此密码。"
                 } else {
-                    "当前连接目标：${if (settings.coreMode == CoreMode.Local) "本机嵌入式 Go 核心" else settings.remoteUrl}"
+                    "当前连接目标：${if (settings.coreMode == CoreMode.Local) "本机 SSH 主机库" else settings.remoteUrl}"
                 },
                 style = DkTextStyle.Caption,
                 color = colors.onSurfaceVariant,
@@ -120,6 +122,11 @@ fun VaultLockScreen(
                         onValueChange = { confirm = it; localErr = null },
                         label = "确认主密码",
                     )
+                }
+                if (settings.coreMode == CoreMode.Local) {
+                    DkSwitchRow(title = "下次自动进入主机列表", checked = auto,
+                        summary = "使用 Android Keystore，设备解锁后无需再输入主密码。手动锁定后需再次验证。",
+                        onCheckedChange = { auto = it })
                 }
                 val err = localErr ?: errorMessage
                 if (!err.isNullOrBlank()) {
@@ -144,7 +151,7 @@ fun VaultLockScreen(
                         localErr = null
                         scope.launch {
                             try {
-                                onUnlock(password, isSetup)
+                                onUnlock(password, isSetup, auto)
                             } catch (e: Exception) {
                                 localErr = e.message ?: "验证失败"
                             } finally {
@@ -159,53 +166,88 @@ fun VaultLockScreen(
                     Spacer(Modifier.height(DkSpacing.sm))
                 }
                 DkButton(
-                    text = "重新连接核心",
+                    text = "重试",
                     modifier = Modifier.fillMaxWidth(),
                     onClick = onRetryConnect,
                 )
             }
         }
 
-        DkSection(title = "运行引擎模式") {
-            DkCard {
-                DkSegmented(
-                    options = CoreMode.entries,
-                    selected = settings.coreMode,
-                    onSelect = { mode -> onChangeSettings { it.copy(coreMode = mode) } },
-                    label = { if (it == CoreMode.Local) "本机 Go 核心" else "局域网网关" },
-                )
-                if (settings.coreMode == CoreMode.Remote) {
-                    Spacer(Modifier.height(DkSpacing.md))
-                    DkTextField(
-                        value = remoteDraft,
-                        onValueChange = { remoteDraft = it },
-                        placeholder = "http://192.168.31.62:2280",
-                    )
-                    Spacer(Modifier.height(DkSpacing.sm))
-                    DkButton(
-                        text = "应用网关地址并连接",
-                        variant = DkButtonVariant.Tonal,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            onChangeSettings { it.copy(remoteUrl = remoteDraft.trim()) }
-                        },
-                    )
-                }
+        if (errorMessage != null || settings.coreMode == CoreMode.Remote) {
+            GatewayPicker(settings, onChangeSettings)
+        } else if (status != null) {
+            GatewayPicker(settings, onChangeSettings, collapsed = true)
+        }
+    }
+}
+
+@Composable
+private fun GatewayPicker(settings: AppSettings, update: ((AppSettings) -> AppSettings) -> Unit, collapsed: Boolean = false) {
+    var expanded by remember { mutableStateOf(!collapsed) }
+    var address by remember(settings.remoteUrl) { mutableStateOf(settings.remoteUrl) }
+    var pending by remember { mutableStateOf<AppSettings?>(null) }
+    var result by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    fun normalized(): String? {
+        val url = address.trim().toHttpUrlOrNull()
+        if (url == null || url.username.isNotEmpty() || url.password.isNotEmpty() || url.query != null ||
+            url.fragment != null || url.encodedPath != "/") {
+            result = "请输入 http 或 https 网关根地址，不包含账号、路径或参数"
+            return null
+        }
+        return url.toString().trimEnd('/')
+    }
+    DkCard {
+        DkArrowRow(title = "主机数据源", summary = if (settings.coreMode == CoreMode.Local) "本机" else settings.remoteUrl,
+            onClick = { expanded = !expanded })
+        if (expanded) {
+            if (settings.coreMode == CoreMode.Remote) DkButton(text = "切换到本机", onClick = {
+                pending = settings.copy(coreMode = CoreMode.Local)
+            })
+            settings.gateways.sorted().forEach { url ->
+                DkRow(title = url, onClick = { address = url; result = "" }, trailing = {
+                    DkIconButton(imageVector = CcSshIcons.delete, contentDescription = "移除收藏地址",
+                        onClick = { update { it.copy(gateways = it.gateways - url) } })
+                })
+            }
+            DkTextField(value = address, onValueChange = { address = it; result = "" }, placeholder = "https://ssh.example.com")
+            if (address.trim().startsWith("http://")) DkWarningCard(message = "HTTP 无传输加密，建议使用 HTTPS 网关。")
+            if (result.isNotEmpty()) DkText(text = result, style = DkTextStyle.Caption, color = dkColors().onSurface)
+            Row(horizontalArrangement = Arrangement.spacedBy(DkSpacing.sm)) {
+                DkButton(text = "测试连接", variant = DkButtonVariant.Tonal, onClick = {
+                    val target = normalized() ?: return@DkButton
+                    result = "测试中…"
+                    scope.launch {
+                        val message = runCatching { "已连接 · " + CoreClient(target).authStatus().version }.getOrElse { it.message ?: "连接失败" }
+                        if (target == address.trim().trimEnd('/')) result = message
+                    }
+                })
+                DkButton(text = "保存并切换", onClick = {
+                    val target = normalized() ?: return@DkButton
+                    pending = settings.copy(coreMode = CoreMode.Remote, remoteUrl = target, gateways = settings.gateways + target)
+                })
             }
         }
     }
+    DkDialog(visible = pending != null, title = "切换主机库", message = "本机与远程网关的主机列表相互独立。切换将关闭当前工作区，请先保存文件。",
+        confirmLabel = "切换", dismissLabel = "取消", onConfirm = { pending?.let { next -> update { next } }; pending = null },
+        onDismiss = { pending = null })
 }
 
 @Composable
 fun HostsTabScreen(
     client: CoreClient,
     hosts: List<HostDto>,
-    aiSessions: List<SessionDto>,
+    sessions: List<SessionDto>,
     settings: AppSettings,
     listState: LazyListState = rememberLazyListState(),
     chromeState: DkChromeState?,
     onRefresh: () -> Unit,
-    onOpenTerminal: () -> Unit,
+    onOpenTerminal: (HostDto) -> Unit,
+    opening: String?,
+    onResume: (String) -> Unit,
+    onChangeSettings: ((AppSettings) -> AppSettings) -> Unit,
+    onMessage: (String) -> Unit,
 ) {
     val colors = dkColors()
     val scope = rememberCoroutineScope()
@@ -223,11 +265,17 @@ fun HostsTabScreen(
                 it.tags.any { t -> t.lowercase().contains(q) }
         }
     }
-    val grouped = remember(filtered) { filtered.groupBy { it.group.ifBlank { "Default" } } }
+    val grouped = filtered.sortedBy { settings.recent.indexOf(settings.hostKey(it.id)).let { i -> if (i < 0) Int.MAX_VALUE else i } }
+        .groupBy { when (settings.hostKey(it.id)) {
+            in settings.favorites -> "收藏"
+            in settings.recent -> "最近连接"
+            else -> it.group.ifBlank { "Default" }
+        } }.toList().sortedBy { when (it.first) { "收藏" -> 0; "最近连接" -> 1; else -> 2 } }
 
     DkScreen(
-        title = "服务器资产",
-        subtitle = if (settings.coreMode == CoreMode.Local) "本机嵌入式加密库" else "已连接 ${settings.remoteUrl}",
+        title = "SSH 主机",
+        subtitle = (if (settings.coreMode == CoreMode.Local) "本机" else "远程网关") +
+            if (settings.style == DkUiMode.Miuix) "  ·  " + hosts.size + " 台主机  ·  " + sessions.size + " 个会话" else "主机库",
         listState = listState,
         chromeState = chromeState,
         actions = {
@@ -237,7 +285,7 @@ fun HostsTabScreen(
                 onClick = onRefresh,
                 tint = colors.onBackground,
             )
-            DkIconButton(
+            if (settings.style == DkUiMode.Miuix) DkIconButton(
                 imageVector = CcSshIcons.add,
                 contentDescription = "新建主机",
                 onClick = { editingHost = null; showCreateSheet = true },
@@ -245,33 +293,27 @@ fun HostsTabScreen(
             )
         },
     ) {
-        // Summary Hero Card
-        DkCard(press = DkCardPress.Sink) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    DkText(text = "${hosts.size} 台受管服务器", style = DkTextStyle.Title, color = colors.onSurface)
-                    DkText(
-                        text = "AI 开放 ${hosts.count { it.aiEnabled }} 台 · 活跃 AI 会话 ${aiSessions.size}",
-                        style = DkTextStyle.Caption,
-                        color = colors.onSurfaceVariant,
-                    )
+        if (settings.style == DkUiMode.Material) {
+            DkCard(containerColor = colors.secondaryContainer, cornerRadius = 28.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        DkText("${hosts.size} 台主机", style = DkTextStyle.Title, color = colors.onSecondaryContainer)
+                        DkText("${sessions.size} 个活跃会话", style = DkTextStyle.Caption, color = colors.onSecondaryContainer)
+                    }
+                    DkButton(text = "添加", leadingIcon = CcSshIcons.add,
+                        onClick = { editingHost = null; showCreateSheet = true })
                 }
-                DkButton(
-                    text = "新建",
-                    variant = DkButtonVariant.Tonal,
-                    leadingIcon = CcSshIcons.add,
-                    onClick = { editingHost = null; showCreateSheet = true },
-                )
+            }
+            Spacer(Modifier.height(DkSpacing.md))
+        }
+        if (sessions.isNotEmpty()) DkSection(title = "继续会话") {
+            sessions.forEach { session ->
+                DkRow(title = session.hostAlias, summary = "SSH · " + session.id.takeLast(6),
+                    leadingIcon = CcSshIcons.terminal, onClick = { onResume(session.id) })
             }
         }
 
-        Spacer(Modifier.height(DkSpacing.md))
-
-        DkSearchBar(
+        if (hosts.isNotEmpty()) DkSearchBar(
             value = query,
             onValueChange = { query = it },
             placeholder = "搜索主机别名、分组、标签或地址",
@@ -282,10 +324,12 @@ fun HostsTabScreen(
             Spacer(Modifier.height(DkSpacing.lg))
             DkCard {
                 DkEmptyState(
-                    title = "暂无 SSH 主机",
-                    description = "点击右上角 + 添加你的服务器，或前往设置页导入 .ccssh 加密备份。",
+                    title = if (query.isBlank()) "添加第一台主机" else "未找到匹配的主机",
+                    description = if (query.isBlank()) "保存连接后就能使用终端和远程文件。也可以从设置中导入备份。" else "试试主机名、分组或地址。",
                     icon = CcSshIcons.terminal,
                 )
+                if (query.isBlank() && settings.style == DkUiMode.Miuix) DkButton(
+                    text = "添加主机", modifier = Modifier.fillMaxWidth(), onClick = { editingHost = null; showCreateSheet = true })
             }
         } else {
             grouped.forEach { (groupName, items) ->
@@ -294,15 +338,18 @@ fun HostsTabScreen(
                         items.forEachIndexed { idx, host ->
                             DkGroupItem(index = idx, count = items.size) {
                                 DkRow(
-                                    title = host.alias,
-                                    summary = "${host.username}@${host.address}:${host.port}" +
+                                    title = if (opening == host.id) "正在连接 " + host.alias else host.alias,
+                                    summary = (if (sessions.any { it.hostId == host.id }) "在线 · " else "") + "${host.username}@${host.address}:${host.port}" +
                                         if (host.description.isNotBlank()) " · ${host.description}" else "",
                                     leadingIcon = CcSshIcons.terminal,
                                     trailing = {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            if (host.aiEnabled) {
-                                                DkStatusTag(text = "AI", color = colors.primary)
-                                            }
+                                            val id = settings.hostKey(host.id)
+                                            DkIconButton(imageVector = CcSshIcons.star,
+                                                contentDescription = if (id in settings.favorites) "取消收藏" else "收藏",
+                                                tint = if (id in settings.favorites) colors.primary else colors.onSurfaceVariant,
+                                                onClick = { onChangeSettings { it.copy(favorites =
+                                                    if (id in it.favorites) it.favorites - id else it.favorites + id) } })
                                             DkIconButton(
                                                 imageVector = CcSshIcons.edit,
                                                 contentDescription = "编辑 ${host.alias}",
@@ -314,7 +361,7 @@ fun HostsTabScreen(
                                             )
                                         }
                                     },
-                                    onClick = onOpenTerminal,
+                                    onClick = { onOpenTerminal(host) },
                                     showArrow = false,
                                 )
                             }
@@ -329,9 +376,13 @@ fun HostsTabScreen(
         visible = showCreateSheet,
         initial = editingHost,
         onDismiss = { showCreateSheet = false },
-        onSave = { alias, group, tags, desc, ai, addr, port, user, authType, pwd, key ->
+        hosts = hosts,
+        onTest = { id -> scope.launch {
+            onMessage(runCatching { client.testHost(id) }.getOrElse { it.message ?: "连接失败" })
+        } },
+        onSave = { alias, group, tags, desc, ai, addr, port, user, authType, pwd, key, options ->
             scope.launch {
-                client.saveHost(
+                try { client.saveHost(
                     id = editingHost?.id,
                     alias = alias,
                     group = group,
@@ -343,8 +394,11 @@ fun HostsTabScreen(
                     username = user,
                     authType = authType,
                     password = pwd,
-                    privateKey = key,
-                )
+                    privateKey = key, options = options,
+                ) } catch (e: Exception) {
+                    onMessage(e.message ?: "保存失败")
+                    return@launch
+                }
                 showCreateSheet = false
                 onRefresh()
             }
@@ -352,7 +406,10 @@ fun HostsTabScreen(
         onDelete = editingHost?.let { target ->
             {
                 scope.launch {
-                    client.deleteHost(target.id)
+                    try { client.deleteHost(target.id) } catch (e: Exception) {
+                        onMessage(e.message ?: "删除失败")
+                        return@launch
+                    }
                     showCreateSheet = false
                     onRefresh()
                 }
@@ -366,9 +423,16 @@ private fun HostEditorSheet(
     visible: Boolean,
     initial: HostDto?,
     onDismiss: () -> Unit,
-    onSave: (String, String, List<String>, String, Boolean, String, Int, String, String, String, String) -> Unit,
+    hosts: List<HostDto>,
+    onTest: (String) -> Unit,
+    onSave: (String, String, List<String>, String, Boolean, String, Int, String, String, String, String, HostOptions) -> Unit,
     onDelete: (() -> Unit)?,
 ) {
+    var options by remember(initial, visible) { mutableStateOf(initial?.advanced ?: HostOptions()) }
+    var advanced by remember(initial, visible) { mutableStateOf(false) }
+    var delete by remember(initial, visible) { mutableStateOf(false) }
+    DkDialog(visible = delete, title = "删除主机", message = "确认删除 " + initial?.alias.orEmpty() + " 和已保存的凭据？",
+        confirmLabel = "删除", dismissLabel = "取消", onConfirm = { delete = false; onDelete?.invoke() }, onDismiss = { delete = false })
     var alias by remember(initial, visible) { mutableStateOf(initial?.alias ?: "") }
     var group by remember(initial, visible) { mutableStateOf(initial?.group ?: "Default") }
     var tags by remember(initial, visible) { mutableStateOf(initial?.tags?.joinToString(", ") ?: "") }
@@ -387,16 +451,7 @@ private fun HostEditorSheet(
         title = if (initial == null) "新建 SSH 主机" else "编辑 ${initial.alias}",
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(DkSpacing.sm)) {
-            DkTextField(value = alias, onValueChange = { alias = it }, placeholder = "主机别名（MCP 唯一标识，如 istore-os）")
-            DkTextField(value = group, onValueChange = { group = it }, placeholder = "分组（如 Home / Prod）")
-            DkTextField(value = tags, onValueChange = { tags = it }, placeholder = "标签（逗号分隔）")
-            DkTextField(value = desc, onValueChange = { desc = it }, placeholder = "备注说明（对 AI 可见）")
-            DkSwitchRow(
-                title = "允许 AI 通过 MCP 访问",
-                summary = "仅暴露别名、标签与备注，绝不暴露 IP 与凭据",
-                checked = aiEnabled,
-                onCheckedChange = { aiEnabled = it },
-            )
+            DkTextField(value = alias, onValueChange = { alias = it }, placeholder = "主机名称，例如 lab-server")
             DkTextField(value = address, onValueChange = { address = it }, placeholder = "IP 或域名（如 192.168.31.62）")
             Row(horizontalArrangement = Arrangement.spacedBy(DkSpacing.sm)) {
                 DkTextField(
@@ -431,7 +486,34 @@ private fun HostEditorSheet(
                     placeholder = if (initial?.hasPrivateKey == true) "PEM 私钥（留空保持不变）" else "粘贴 OpenSSH / PEM 私钥",
                 )
             }
-            Spacer(Modifier.height(DkSpacing.xs))
+            if (authType == "key") DkPasswordField(value = options.passphrase,
+                onValueChange = { options = options.copy(passphrase = it) }, label = "私钥口令（留空保持不变）")
+            DkTextField(value = group, onValueChange = { group = it }, placeholder = "分组（如 Home / Prod）")
+            DkTextField(value = tags, onValueChange = { tags = it }, placeholder = "标签（逗号分隔）")
+            DkTextField(value = desc, onValueChange = { desc = it }, placeholder = "备注")
+            DkSwitchRow(
+                title = "允许 AI 通过 MCP 访问",
+                summary = "开启后，已授权的 AI 可以使用这台主机",
+                checked = aiEnabled,
+                onCheckedChange = { aiEnabled = it },
+            )
+            DkArrowRow(title = "高级连接选项", summary = "跳板机、代理、心跳", onClick = { advanced = !advanced })
+            if (advanced) {
+                val jumps = listOf("") + hosts.filter { it.id != initial?.id }.map { it.id }
+                DkArrowRow(title = "跳板机", summary = hosts.find { it.id == options.jump }?.alias ?: "无",
+                    onClick = { options = options.copy(jump = jumps[(jumps.indexOf(options.jump)+1) % jumps.size]) })
+                DkSegmented(options = listOf("", "socks5", "http"), selected = options.proxy,
+                    onSelect = { options = options.copy(proxy = it) }, label = { it.ifEmpty { "无代理" } })
+                if (options.proxy.isNotEmpty()) {
+                    DkTextField(value = options.proxyAddr, onValueChange = { options = options.copy(proxyAddr = it) }, placeholder = "代理地址 host:port")
+                    DkTextField(value = options.proxyUser, onValueChange = { options = options.copy(proxyUser = it) }, placeholder = "代理用户")
+                    DkPasswordField(value = options.proxyPassword, onValueChange = { options = options.copy(proxyPassword = it) }, label = "代理密码（留空保持不变）")
+                }
+                DkText(text = "心跳间隔（秒）", style = DkTextStyle.Caption, color = dkColors().onSurface)
+                DkTextField(value = options.keepAlive.takeIf { it > 0 }?.toString().orEmpty(),
+                    onValueChange = { options = options.copy(keepAlive = it.filter(Char::isDigit).take(5).toIntOrNull() ?: 0) }, placeholder = "30")
+            }
+            if (initial != null) DkButton(text = "测试已保存的连接", variant = DkButtonVariant.Tonal, onClick = { onTest(initial.id) })
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(DkSpacing.sm),
@@ -440,13 +522,13 @@ private fun HostEditorSheet(
                     DkButton(
                         text = "删除",
                         variant = DkButtonVariant.Text,
-                        onClick = onDelete,
+                        onClick = { delete = true },
                     )
                 }
                 Spacer(Modifier.weight(1f))
                 DkButton(
                     text = "保存",
-                    enabled = alias.isNotBlank() && address.isNotBlank() && username.isNotBlank(),
+                    enabled = alias.isNotBlank() && address.isNotBlank() && username.isNotBlank() && (port.toIntOrNull() ?: 0) in 1..65535,
                     onClick = {
                         onSave(
                             alias.trim(),
@@ -460,6 +542,7 @@ private fun HostEditorSheet(
                             authType,
                             password,
                             privateKey,
+                            options,
                         )
                     },
                 )
@@ -478,11 +561,17 @@ fun McpTabScreen(
     listState: LazyListState = rememberLazyListState(),
     chromeState: DkChromeState?,
     onRefresh: () -> Unit,
-    onWatchInTerminal: () -> Unit,
+    onWatchInTerminal: (String) -> Unit,
+    onBack: () -> Unit,
+    onMessage: (String) -> Unit,
 ) {
     val colors = dkColors()
     val scope = rememberCoroutineScope()
     var showMintSheet by remember { mutableStateOf(false) }
+    var aliases by remember { mutableStateOf("") }
+    var tags by remember { mutableStateOf("") }
+    var tools by remember { mutableStateOf("") }
+    var days by remember { mutableStateOf("30") }
     var newTokenName by remember { mutableStateOf("") }
     var mintedRawToken by remember { mutableStateOf("") }
 
@@ -502,6 +591,7 @@ fun McpTabScreen(
 
     DkScreen(
         title = "MCP 网关",
+        onBack = onBack,
         subtitle = "零凭证暴露 · 严格别名隔离",
         listState = listState,
         chromeState = chromeState,
@@ -559,14 +649,14 @@ fun McpTabScreen(
                                         DkButton(
                                             text = "围观",
                                             variant = DkButtonVariant.Tonal,
-                                            onClick = onWatchInTerminal,
+                                            onClick = { onWatchInTerminal(s.id) },
                                         )
                                         DkIconButton(
                                             imageVector = CcSshIcons.delete,
                                             contentDescription = "终止 AI 会话",
                                             onClick = {
                                                 scope.launch {
-                                                    client.closeSession(s.id)
+                                                    runCatching { client.closeSession(s.id) }.onFailure { onMessage(it.message ?: "终止失败") }
                                                     onRefresh()
                                                 }
                                             },
@@ -574,7 +664,7 @@ fun McpTabScreen(
                                         )
                                     }
                                 },
-                                onClick = onWatchInTerminal,
+                                onClick = { onWatchInTerminal(s.id) },
                                 showArrow = false,
                             )
                         }
@@ -611,7 +701,7 @@ fun McpTabScreen(
                                             contentDescription = "删除 Token",
                                             onClick = {
                                                 scope.launch {
-                                                    client.deleteToken(tok.id)
+                                                    runCatching { client.deleteToken(tok.id) }.onFailure { onMessage(it.message ?: "删除失败") }
                                                     onRefresh()
                                                 }
                                             },
@@ -666,13 +756,20 @@ fun McpTabScreen(
                 onValueChange = { newTokenName = it },
                 placeholder = "Token 名称（如 Antigravity-Phone）",
             )
+            DkTextField(value = aliases, onValueChange = { aliases = it }, placeholder = "允许的主机别名，逗号分隔")
+            DkTextField(value = tags, onValueChange = { tags = it }, placeholder = "允许的标签，逗号分隔")
+            DkTextField(value = tools, onValueChange = { tools = it }, placeholder = "允许的工具，逗号分隔")
+            DkText(text = "有效天数（0 表示长期）", style = DkTextStyle.Caption, color = colors.onSurface)
+            DkTextField(value = days, onValueChange = { days = it.filter(Char::isDigit).take(4) }, placeholder = "30")
+            DkWarningCard(message = "别名与标签均为空时包含全部已授权主机。工具留空将允许所有工具。")
             DkButton(
                 text = "生成 Token",
-                enabled = newTokenName.isNotBlank(),
+                enabled = newTokenName.isNotBlank() && days.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     scope.launch {
-                        val raw = client.createToken(newTokenName.trim())
+                        val raw = runCatching { client.createToken(newTokenName.trim(), aliases, tags, tools, days.toInt()) }
+                            .getOrElse { onMessage(it.message ?: "签发失败"); return@launch }
                         mintedRawToken = raw
                         newTokenName = ""
                         showMintSheet = false
@@ -695,62 +792,39 @@ fun SettingsTabScreen(
     onExportBackup: (password: String) -> Unit,
     onImportBackup: (password: String) -> Unit,
     onLockVault: () -> Unit,
+    onOpenMcp: () -> Unit,
 ) {
     val colors = dkColors()
-    var remoteDraft by remember(settings.remoteUrl) { mutableStateOf(settings.remoteUrl) }
     var showExportDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
     var backupPwd by remember { mutableStateOf("") }
+    var confirmLan by remember { mutableStateOf(false) }
     var showLockConfirm by remember { mutableStateOf(false) }
 
     DkScreen(
         title = "设置",
-        subtitle = "DesignKit 双主题 · 安全与加密备份",
+        subtitle = "SSH 主机库、外观与加密备份",
         listState = listState,
         chromeState = chromeState,
     ) {
-        DkSection(title = "连接与引擎") {
+        GatewayPicker(settings, onChangeSettings, collapsed = true)
+        DkSection(title = "外观") {
             DkCard {
-                DkSegmented(
-                    options = CoreMode.entries,
-                    selected = settings.coreMode,
-                    onSelect = { m -> onChangeSettings { it.copy(coreMode = m) } },
-                    label = { if (it == CoreMode.Local) "本机 Go 核心" else "局域网网关" },
-                )
-                Spacer(Modifier.height(DkSpacing.md))
-                if (settings.coreMode == CoreMode.Local) {
-                    DkSwitchRow(
-                        title = "允许局域网设备调用本机 MCP",
-                        summary = "绑定 0.0.0.0:2280（关闭则仅本机 127.0.0.1 可用）",
-                        checked = settings.lanMcpEnabled,
-                        onCheckedChange = { v -> onChangeSettings { it.copy(lanMcpEnabled = v) } },
-                    )
-                } else {
-                    DkTextField(
-                        value = remoteDraft,
-                        onValueChange = { remoteDraft = it },
-                        placeholder = "http://192.168.31.62:2280",
-                    )
-                    Spacer(Modifier.height(DkSpacing.sm))
-                    DkButton(
-                        text = "保存并重连网关",
-                        variant = DkButtonVariant.Tonal,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { onChangeSettings { it.copy(remoteUrl = remoteDraft.trim()) } },
-                    )
+                val material = settings.style == DkUiMode.Material
+                DkCard(containerColor = if (material) colors.primaryContainer else colors.surfaceContainerHigh,
+                    cornerRadius = if (material) 26.dp else 12.dp) {
+                    DkText(if (material) "Material 3" else "Miuix", style = DkTextStyle.Title, color = colors.primary)
+                    DkText(if (material) "青绿色调  ·  大圆角  ·  固定导航" else "中性灰蓝  ·  紧凑列表  ·  悬浮导航",
+                        style = DkTextStyle.Caption, color = if (material) colors.onPrimaryContainer else colors.onSurface)
                 }
-            }
-        }
-
-        DkSection(title = "外观风格 (DesignKit)") {
-            DkCard {
-                DkText(text = "界面语言", style = DkTextStyle.Caption, color = colors.onSurfaceVariant)
+                Spacer(Modifier.height(DkSpacing.md))
+                DkText(text = "界面风格", style = DkTextStyle.Caption, color = colors.onSurfaceVariant)
                 Spacer(Modifier.height(DkSpacing.xs))
                 DkSegmented(
                     options = listOf(DkUiMode.Miuix, DkUiMode.Material),
                     selected = settings.style,
                     onSelect = { s -> onChangeSettings { it.copy(style = s) } },
-                    label = { if (it == DkUiMode.Miuix) "Miuix" else "Material 3 Expressive" },
+                    label = { if (it == DkUiMode.Miuix) "Miuix" else "Material 3" },
                 )
                 Spacer(Modifier.height(DkSpacing.md))
                 DkText(text = "明暗主题", style = DkTextStyle.Caption, color = colors.onSurfaceVariant)
@@ -768,9 +842,9 @@ fun SettingsTabScreen(
                     },
                 )
                 Spacer(Modifier.height(DkSpacing.sm))
-                DkSwitchRow(
-                    title = "液态玻璃底栏",
-                    summary = "API 33+ 开启实时采样玻璃折射，低版本自动降级实色",
+                if (settings.style == DkUiMode.Miuix) DkSwitchRow(
+                    title = "悬浮玻璃底栏",
+                    summary = "主机和设置页使用玻璃效果，终端和文件页使用实色",
                     checked = settings.glass,
                     onCheckedChange = { g -> onChangeSettings { it.copy(glass = g) } },
                 )
@@ -784,10 +858,10 @@ fun SettingsTabScreen(
 
         DkSection(title = "安全与加密备份") {
             Column {
-                DkGroupItem(index = 0, count = 4) {
+                if (settings.coreMode == CoreMode.Local) DkGroupItem(index = 0, count = 4) {
                     DkSwitchRow(
-                        title = "Android Keystore 自动解锁",
-                        summary = "使用硬件级密钥托管自动解锁，重启 App 免重复输主密码",
+                        title = "本机自动解锁",
+                        summary = "通过 Android Keystore 在下次启动时打开 SSH 主机库",
                         checked = status?.autoUnlockEnabled == true,
                         onCheckedChange = onToggleAutoUnlock,
                     )
@@ -813,6 +887,17 @@ fun SettingsTabScreen(
                         leadingIcon = CcSshIcons.lock,
                         onClick = { showLockConfirm = true },
                     )
+                }
+            }
+        }
+
+        DkSection(title = "扩展功能") {
+            DkCard {
+                DkArrowRow(title = "MCP 网关", summary = "按需配置 AI 访问、会话和审计", onClick = onOpenMcp)
+                if (settings.coreMode == CoreMode.Local) {
+                    DkSwitchRow(title = "允许局域网访问 MCP", summary = "切换后会重启本机服务并断开会话",
+                        checked = settings.lanMcpEnabled,
+                        onCheckedChange = { confirmLan = true })
                 }
             }
         }
@@ -858,10 +943,15 @@ fun SettingsTabScreen(
         }
     }
 
+    DkDialog(visible = confirmLan, title = if (settings.lanMcpEnabled) "停止局域网 MCP" else "启用局域网 MCP",
+        message = "这会重启本机服务并断开当前 SSH 会话。请先保存编辑中的文件。局域网 MCP 仅限可信网络使用。",
+        confirmLabel = "继续", dismissLabel = "取消",
+        onConfirm = { confirmLan = false; onChangeSettings { it.copy(lanMcpEnabled = !it.lanMcpEnabled) } },
+        onDismiss = { confirmLan = false })
     DkDialog(
         visible = showLockConfirm,
         title = "锁定加密库",
-        message = "确认立即锁定加密库并断开当前所有 SSH 连接？",
+        message = "将断开所有 SSH 连接。本机下次打开时需要输入主密码，确定锁定？",
         confirmLabel = "锁定",
         dismissLabel = "取消",
         onConfirm = {

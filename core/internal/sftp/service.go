@@ -2,7 +2,9 @@ package sftp
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"mime"
@@ -190,6 +192,103 @@ func (s *Service) ReadFile(ctx context.Context, hostID, remotePath string, offse
 		return nil
 	})
 	return data, totalSize, truncated, err
+}
+
+const EditorLimit = 2 << 20
+
+// SaveEditorFile never overwrites a preview, a symlink, or a non-regular file.
+// MCP's write API also supports creating files and has separate semantics.
+func (s *Service) SaveEditorFile(ctx context.Context, hostID, remotePath string, data []byte, backup bool) error {
+	if len(data) > EditorLimit {
+		return fmt.Errorf("文件超过 2 MiB 编辑限制")
+	}
+	return s.withClient(ctx, hostID, func(c *pkgsftp.Client) error {
+		dst, err := normalizeRemotePath(c, remotePath)
+		if err != nil {
+			return err
+		}
+		return saveEditorFile(c, dst, data, backup)
+	})
+}
+
+func saveEditorFile(c *pkgsftp.Client, dst string, data []byte, backup bool) error {
+	info, err := c.Lstat(dst)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() > EditorLimit {
+		return fmt.Errorf("仅允许保存不超过 2 MiB 的普通文件")
+	}
+	if _, ok := c.HasExtension("posix-rename@openssh.com"); !ok {
+		return fmt.Errorf("此 SFTP 服务不支持原子替换，请先下载后编辑")
+	}
+	stage := func(target string, src io.Reader, size int64) error {
+		var id [12]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return err
+		}
+		temp := path.Join(path.Dir(dst), fmt.Sprintf(".ccssh-%x.tmp", id))
+		f, err := c.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+		if err != nil {
+			return err
+		}
+		defer c.Remove(temp)
+		// Restrict access before copying any contents.
+		if err = f.Chmod(0600); err != nil {
+			f.Close()
+			return err
+		}
+		n, err := io.Copy(f, io.LimitReader(src, size+1))
+		closeErr := f.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if n != size {
+			return fmt.Errorf("文件大小发生变化，请重新打开")
+		}
+		st, err := c.Stat(temp)
+		if err != nil {
+			return err
+		}
+		if st.Size() != size {
+			return fmt.Errorf("临时文件大小校验失败")
+		}
+		if target == dst {
+			original, ok1 := info.Sys().(*pkgsftp.FileStat)
+			created, ok2 := st.Sys().(*pkgsftp.FileStat)
+			if ok1 && ok2 && (original.UID != created.UID || original.GID != created.GID) {
+				if err = c.Chown(temp, int(original.UID), int(original.GID)); err != nil {
+					return err
+				}
+			}
+			if err = c.Chmod(temp, info.Mode().Perm()); err != nil {
+				return err
+			}
+			now, err := c.Lstat(dst)
+			if err != nil {
+				return err
+			}
+			if now.Mode() != info.Mode() || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) {
+				return fmt.Errorf("远端文件已变更，请重新打开")
+			}
+		}
+		return c.PosixRename(temp, target)
+	}
+	if backup {
+		src, err := c.Open(dst)
+		if err != nil {
+			return err
+		}
+		err = stage(dst+".bak", src, info.Size())
+		src.Close()
+		if err != nil {
+			return fmt.Errorf("备份失败: %w", err)
+		}
+	}
+	return stage(dst, bytes.NewReader(data), int64(len(data)))
 }
 
 // WriteFile writes content to remotePath, optionally backing up an existing file to <path>.bak first.
@@ -420,7 +519,6 @@ func (s *Service) BatchChmod(ctx context.Context, hostID string, paths []string,
 func (s *Service) DownloadZipStream(ctx context.Context, hostID string, paths []string, w io.Writer) error {
 	return s.withClient(ctx, hostID, func(c *pkgsftp.Client) error {
 		zw := zip.NewWriter(w)
-		defer zw.Close()
 
 		usedNames := make(map[string]int)
 		uniqueName := func(base string) string {
@@ -440,7 +538,7 @@ func (s *Service) DownloadZipStream(ctx context.Context, hostID string, paths []
 
 		var addNode func(remotePath, arcPrefix string) error
 		addNode = func(remotePath, arcPrefix string) error {
-			info, err := c.Stat(remotePath)
+			info, err := c.Lstat(remotePath)
 			if err != nil {
 				return err
 			}
@@ -450,8 +548,8 @@ func (s *Service) DownloadZipStream(ctx context.Context, hostID string, paths []
 					return err
 				}
 				if len(entries) == 0 {
-					_, _ = zw.Create(strings.TrimSuffix(arcPrefix, "/") + "/")
-					return nil
+					_, err := zw.Create(strings.TrimSuffix(arcPrefix, "/") + "/")
+					return err
 				}
 				for _, e := range entries {
 					if err := addNode(path.Join(remotePath, e.Name()), path.Join(arcPrefix, e.Name())); err != nil {
@@ -459,6 +557,9 @@ func (s *Service) DownloadZipStream(ctx context.Context, hostID string, paths []
 					}
 				}
 				return nil
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("无法打包符号链接或特殊文件：%s", remotePath)
 			}
 			hdr, err := zip.FileInfoHeader(info)
 			if err != nil {
@@ -489,7 +590,7 @@ func (s *Service) DownloadZipStream(ctx context.Context, hostID string, paths []
 				return err
 			}
 		}
-		return nil
+		return zw.Close()
 	})
 }
 
@@ -515,7 +616,7 @@ func detectContentType(filename string, data []byte) string {
 	case ".pdf":
 		return "application/pdf"
 	}
-	if ct := mime.TypeByExtension(ext); ct != "" {
+	if ct := mime.TypeByExtension(ext); ct != "" && ct != "application/octet-stream" {
 		return ct
 	}
 	if len(data) > 0 {

@@ -1,10 +1,24 @@
-# cc-ssh Android 客户端（Jetpack Compose + DesignKit + gomobile）
+# cc-ssh Android
 
-* **DesignKit 双主题原生体验**：完整接入 [`gxy1110/designkit`](https://github.com/gxy1110/designkit) 的 `:designkit-core` 与 `:designkit-components`，原生支持 **Miuix** 与 **Material 3 Expressive** 双风格切换、默认亮色/暗色/AMOLED 纯黑、液态玻璃悬浮底栏（API 33+ 实时采样，低版本自动降级实色）、折叠顶栏与 `PagerNavigationSpringSpec` 弹性翻页，平板端自动切换侧边栏。
-* **本机 Go Core + 局域网网关双模式**：
-  * **本机模式**：通过 `gomobile` 将 Go 核心引擎打包为 `ccsshcore.aar` 内嵌到 App 中，手机离线即可直连 SSH、管理 SFTP/监控并按需开启本机或局域网 MCP 网关。
-  * **局域网网关模式**：一键切换到 iStoreOS / Linux 上的 `cc-ssh` 服务端（如 `http://192.168.31.62:2280`）。
-* **Android Keystore 硬件级保护**：自动解锁密钥通过 `AndroidKeyStore`（AES-256-GCM）加密存储；支持与 Windows/Linux 完全互通的 `.ccssh` 加密备份导入导出。
-* **触控快捷按键栏**：终端工作台底部配备 `ESC`、`TAB`、`Ctrl+C`、`Ctrl+D`、`方向键`、`|`、`/` 等高频运维快捷键。
+Android 应用仅构建 **arm64-v8a**，最低 Android 7.0。主导航提供主机、终端、文件和设置。SSH 连接无需 MCP Token。
 
-> UI 组件库源自 `gxy1110/designkit`（GPL-3.0-or-later，许可文件保留于 `android/LICENSE-DESIGNKIT`）。
+## 登录与锁定
+
+本机模式首次设置主密码。已有用户解锁时保留「下次自动进入主机列表」即可启用，后续通过 Android Keystore 解锁并由进程内的 Go 服务签发一次启动会话。主密码不会保存到偏好设置。任何可以使用这台已解锁设备的人也能进入应用，请根据设备使用情况决定是否开启。
+
+在设置里关闭自动解锁，或选择「立即锁定加密库」，下次必须输入主密码。Keystore 不可用时也会回退到主密码，请妥善保管。远程网关使用独立的、按地址加密保管的会话，服务端登录过期或被锁定后需重新验证。Android 从安装包加载工作区页面，通过当前网关的 API 和 WebSocket 访问数据。手机浏览器仍由网关提供页面。
+
+## 外观与工作区
+
+「设置 → 外观」分别控制界面风格和明暗。Miuix 使用紧凑列表和悬浮导航。Material 3 使用青绿色卡片和固定导航。进入终端后可以通过服务器图标切换主机。文件页也可以直接选择主机，不必先打开 SSH 终端。
+
+- 点击主机建立连接，点击「继续会话」重新打开存活会话。主机编辑支持跳板机、代理、心跳间隔和私钥口令。
+- 「文件」和「终端」共享一个 WebView。点按打开目录，长按多选，下载单文件或 ZIP 时使用系统保存框。工具菜单可调整字号和快捷键。在线编辑只允许不超过 2 MiB 的普通文件，要求 SFTP 支持原子替换。写入失败时请保留编辑内容并检查远端权限。
+- 在设置里测试、收藏和切换网关。不同主机库互相独立，通过加密备份手动迁移数据。切换前请保存编辑内容。
+- 设置中的「扩展功能」提供 MCP 管理和审计。局域网访问默认关闭，打开后其他设备仅可访问 MCP 端点。仅在可信网络使用，远程网关优先配置 HTTPS。
+
+## 构建
+
+按 [Android 构建工作流](../.github/workflows/release-android.yml) 先构建 Web 前端并复制到 Go 嵌入目录，再通过 gomobile 的 android/arm64 目标生成 AAR，最后运行 Gradle 的 :app:assembleDebug。工作流检查 APK 中的全部原生库架构。调试签名与其他机器构建的版本可能不同，请在更换签名前导出加密备份。
+
+UI 组件来自 [DesignKit](https://github.com/gxy1110/designkit)，授权文件见 [LICENSE-DESIGNKIT](LICENSE-DESIGNKIT)。

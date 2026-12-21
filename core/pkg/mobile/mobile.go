@@ -49,11 +49,20 @@ func Start(dataDir string, listenAddr string, version string, ks KeyStoreBridge)
 		DataDir:            dataDir,
 		KeyStore:           store,
 		DisableWebUI:       false,
+		DeviceSession:      true,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &Engine{inst: inst}, nil
+}
+
+// TakeDeviceCookie is a private process handoff, never part of the REST API.
+func (e *Engine) TakeDeviceCookie() string {
+	if e == nil || e.inst == nil {
+		return ""
+	}
+	return e.inst.TakeDeviceCookie()
 }
 
 // BaseUrl returns the local HTTP base URL (e.g. http://127.0.0.1:2280).

@@ -47,7 +47,7 @@ export const LockScreen: React.FC<Props> = ({ status, dark, onToggleDark, onAuth
   };
 
   return (
-    <div className="min-h-screen w-full flex items-center justify-center relative bg-gradient-to-br from-slate-100 via-white to-sky-50 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950 px-4 transition-colors">
+    <div className="h-dvh overflow-auto py-16 w-full flex items-center-safe justify-center relative bg-gradient-to-br from-slate-100 via-white to-sky-50 dark:from-slate-950 dark:via-slate-900 dark:to-slate-950 px-4 transition-colors">
       <button
         type="button"
         onClick={onToggleDark}
@@ -65,7 +65,7 @@ export const LockScreen: React.FC<Props> = ({ status, dark, onToggleDark, onAuth
           </div>
           <div>
             <h1 className="text-xl font-semibold text-slate-900 dark:text-white tracking-tight">cc-ssh</h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400">加密 SSH 终端 & 零凭证暴露 MCP 网关</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">SSH 主机、终端与文件管理</p>
           </div>
         </div>
 
@@ -76,7 +76,7 @@ export const LockScreen: React.FC<Props> = ({ status, dark, onToggleDark, onAuth
               ? '首次启动：请设置主密码以初始化 AES-256-GCM 加密凭证库。服务器地址、账号、密码和私钥均以密文落盘，永不向 AI 暴露。'
               : status.unlocked
                 ? '加密库当前处于已解锁状态（机器密钥托管），请输入主密码进入 WebUI 控制台。'
-                : '加密库当前处于锁定状态，请输入主密码解锁并启动 SSH 与 MCP 服务。'}
+                : '加密库当前处于锁定状态，请输入主密码访问 SSH 主机。'}
           </div>
         </div>
 

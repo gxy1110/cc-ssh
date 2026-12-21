@@ -55,7 +55,7 @@ jobs:
           "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;37.0.0" "ndk;27.2.12479018"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      - name: Build Go Core Android AAR via gomobile (arm64 + x86_64)
+      - name: Build Go Core Android AAR via gomobile (arm64-v8a)
         working-directory: core
         run: |
           go install golang.org/x/mobile/cmd/gomobile@latest
@@ -66,7 +66,7 @@ jobs:
           go get golang.org/x/mobile/bind
           go mod tidy
           mkdir -p ../android/app/libs
-          gomobile bind -v -target=android/arm64,android/amd64 -androidapi 24 -o ../android/app/libs/ccsshcore.aar ./pkg/mobile
+          gomobile bind -v -target=android/arm64 -androidapi 24 -o ../android/app/libs/ccsshcore.aar ./pkg/mobile
           ls -lh ../android/app/libs/ccsshcore.aar
 
       - uses: gradle/actions/setup-gradle@v4
@@ -79,18 +79,19 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
           mkdir -p ../release
-          cp app/build/outputs/apk/debug/app-debug.apk ../release/cc-ssh-android-arm64-x86_64.apk
+          cp app/build/outputs/apk/debug/app-debug.apk ../release/cc-ssh-android-arm64.apk
+          test "$(unzip -Z1 ../release/cc-ssh-android-arm64.apk | awk -F/ '/^lib\/.*\.so$/ {print $2}' | sort -u)" = "arm64-v8a"
           ls -lh ../release
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-android-apk
-          path: release/cc-ssh-android-arm64-x86_64.apk
+          path: release/cc-ssh-android-arm64.apk
           if-no-files-found: error
 
       - name: Attach APK to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release/cc-ssh-android-arm64-x86_64.apk
+          files: release/cc-ssh-android-arm64.apk
           generate_release_notes: true

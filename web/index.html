@@ -2,9 +2,17 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <title>cc-ssh — SSH & MCP Workbench</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>cc-ssh — SSH 终端</title>
     <script>
+      const params = new URLSearchParams(location.search);
+      if (params.get('embedded') === 'android') {
+        document.documentElement.dataset.android = params.get('style') === 'material' ? 'material' : 'miuix';
+        window.addEventListener('error', (event) => {
+          if (event.target instanceof HTMLScriptElement || event.error) document.title = 'cc-ssh:error';
+        }, true);
+        localStorage.setItem('cc-ssh-theme', params.get('theme') === 'dark' ? 'dark' : 'light');
+      }
       if (localStorage.getItem('cc-ssh-theme') === 'dark') {
         document.documentElement.classList.add('dark');
       }

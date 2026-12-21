@@ -16,12 +16,15 @@ android {
         applicationId = "com.ccssh.android"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.2.1"
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += "arm64-v8a"
         }
     }
+
+    // Serve this APK's client even when connected to a gateway with an older UI.
+    sourceSets["main"].assets.srcDir("../../web/dist")
 
     buildFeatures {
         compose = true

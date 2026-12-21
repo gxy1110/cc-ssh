@@ -7,6 +7,20 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import com.ccssh.android.data.AppSettings
+import com.ccssh.android.ui.VaultLockScreen
+import dev.daji.designkit.core.theme.DkTheme
+import androidx.compose.foundation.isSystemInDarkTheme
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.security.MessageDigest
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,6 +35,7 @@ import com.ccssh.android.data.AppPreferencesCodec
 import com.ccssh.android.data.CoreMode
 import com.ccssh.android.data.appPrefsStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -31,6 +46,18 @@ import java.io.File
 import java.io.IOException
 
 class MainActivity : ComponentActivity() {
+    private fun mcpEndpoint(settings: AppSettings, client: CoreClient): String {
+        if (settings.coreMode == CoreMode.Local && settings.lanMcpEnabled &&
+            localEngine?.listenAddr()?.endsWith(":2280") == true) {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            val address = cm.getLinkProperties(cm.activeNetwork)?.linkAddresses
+                ?.map { it.address }?.firstOrNull { it is java.net.Inet4Address && it.isSiteLocalAddress }
+            if (address != null) return "http://" + address.hostAddress + ":2280/mcp"
+        }
+        return client.baseUrl + "/mcp"
+    }
+
+    private companion object { val startup = Mutex() }
     private var localEngine: Engine? = null
     private var activeClient: CoreClient? = null
     private var pendingBackupPassword: String = ""
@@ -90,74 +117,82 @@ class MainActivity : ComponentActivity() {
             val settings by settingsFlow.collectAsStateWithLifecycle(initialValue = null)
             val current = settings ?: return@setContent
 
-            var baseUrl by remember { mutableStateOf("http://127.0.0.1:2280") }
-            var mcpUrl by remember { mutableStateOf("http://127.0.0.1:2280/mcp") }
-            var engineError by remember { mutableStateOf<String?>(null) }
-
-            LaunchedEffect(current.coreMode, current.lanMcpEnabled, current.remoteUrl) {
-                if (current.coreMode == CoreMode.Local) {
-                    val listen = if (current.lanMcpEnabled) "0.0.0.0:2280" else "127.0.0.1:2280"
-                    withContext(Dispatchers.IO) {
-                        runCatching { localEngine?.stop() }
-                        localEngine = null
-                        val dataDir = File(filesDir, "vault_data").apply { mkdirs() }
-                        val ks = AndroidKeyStoreBridge(dataDir)
-                        try {
-                            val eng = Mobile.start(dataDir.absolutePath, listen, BuildConfig.VERSION_NAME, ks)
-                            localEngine = eng
-                            baseUrl = eng.baseUrl()
-                            mcpUrl = eng.mcpUrl()
-                            engineError = null
-                        } catch (e: Exception) {
-                            engineError = e.message ?: "嵌入式核心启动失败"
-                        }
-                    }
-                } else {
-                    withContext(Dispatchers.IO) {
-                        runCatching { localEngine?.stop() }
-                        localEngine = null
-                    }
-                    val trimmed = current.remoteUrl.trim().trimEnd('/')
-                    baseUrl = trimmed.ifEmpty { "http://192.168.31.62:2280" }
-                    mcpUrl = "$baseUrl/mcp"
-                    engineError = null
+            val updateSettings: ((AppSettings) -> AppSettings) -> Unit = { transform ->
+                lifecycleScope.launch {
+                    appPrefsStore.edit { p -> AppPreferencesCodec.write(p, transform(AppPreferencesCodec.read(p))) }
                 }
             }
-
-            val client = remember(baseUrl) {
-                CoreClient(baseUrl).also { activeClient = it }
-            }
-
-            CcSshApp(
-                settings = current,
-                client = client,
-                mcpUrl = mcpUrl,
-                engineError = engineError,
-                onChangeSettings = { transform ->
-                    lifecycleScope.launch {
-                        appPrefsStore.edit { p ->
-                            AppPreferencesCodec.write(p, transform(AppPreferencesCodec.read(p)))
+            var retry by remember { mutableStateOf(0) }
+            key(current.coreMode, current.lanMcpEnabled, current.remoteUrl, retry) {
+                var ready by remember { mutableStateOf<CoreClient?>(null) }
+                var error by remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(Unit) {
+                    activeClient = null
+                    try {
+                        val client = withContext(Dispatchers.IO) {
+                            startup.withLock {
+                                localEngine?.stop()
+                                localEngine = null
+                                if (current.coreMode == CoreMode.Local) {
+                                    val dir = File(filesDir, "vault_data").apply { mkdirs() }
+                                    val listen = if (current.lanMcpEnabled) "0.0.0.0:2280" else "127.0.0.1:2280"
+                                    val engine = Mobile.start(dir.absolutePath, listen, BuildConfig.VERSION_NAME, AndroidKeyStoreBridge(dir))
+                                    localEngine = engine
+                                    CoreClient(engine.baseUrl(), engine.takeDeviceCookie())
+                                } else {
+                                    val url = current.remoteUrl.toHttpUrl()
+                                    require(url.username.isBlank() && url.password.isBlank() && url.encodedPath == "/" &&
+                                        url.query == null && url.fragment == null) { "请输入网关根地址" }
+                                    val id = MessageDigest.getInstance("SHA-256").digest(url.toString().toByteArray())
+                                        .joinToString("") { "%02x".format(it) }
+                                    val store = AndroidKeyStoreBridge(File(filesDir, "sessions/$id"))
+                                    val cookie = runCatching { String(store.readKey()) }.getOrDefault("")
+                                    CoreClient(url.toString(), cookie, store)
+                                }
+                            }
                         }
+                        activeClient = client
+                        ready = client
+                    } catch (e: Exception) {
+                        error = e.message ?: "无法打开 SSH 主机库"
                     }
-                },
-                onExportBackup = { pwd ->
-                    pendingBackupPassword = pwd
-                    exportBackupLauncher.launch("cc-ssh-backup.ccssh")
-                },
-                onImportBackup = { pwd ->
-                    pendingBackupPassword = pwd
-                    importBackupLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
-                },
-                onShowMessage = { msg ->
-                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
-                },
-            )
+                }
+                val client = ready
+                if (client == null) {
+                    DkTheme(uiMode = current.style, config = current.themeConfig(isSystemInDarkTheme())) {
+                        if (error == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        } else VaultLockScreen(null, error, current, updateSettings,
+                            onUnlock = { _, _, _ -> }, onRetryConnect = { retry++ })
+                    }
+                } else CcSshApp(
+                    settings = current,
+                    client = client,
+                    mcpUrl = mcpEndpoint(current, client),
+                    onChangeSettings = updateSettings,
+                    onExportBackup = { pwd ->
+                        pendingBackupPassword = pwd
+                        exportBackupLauncher.launch("cc-ssh-backup.ccssh")
+                    },
+                    onImportBackup = { pwd ->
+                        pendingBackupPassword = pwd
+                        importBackupLauncher.launch(arrayOf("application/json", "application/octet-stream", "*/*"))
+                    },
+                    onShowMessage = { msg ->
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
         }
     }
 
     override fun onDestroy() {
-        runCatching { localEngine?.stop() }
-        localEngine = null
+        CoroutineScope(Dispatchers.IO).launch {
+            startup.withLock {
+                try { localEngine?.stop() } catch (_: Exception) { /* Already closed. */ }
+                localEngine = null
+            }
+        }
         super.onDestroy()
     }
 }

@@ -1,13 +1,23 @@
-@import "tailwindcss";
+@import 'tailwindcss';
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
-  html, body, #root {
+  html,
+  body,
+  #root {
     height: 100%;
     margin: 0;
     padding: 0;
     overflow: hidden;
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    font-family:
+      'Inter',
+      -apple-system,
+      BlinkMacSystemFont,
+      'Segoe UI',
+      Roboto,
+      'PingFang SC',
+      'Microsoft YaHei',
+      sans-serif;
   }
 
   /* Slim custom scrollbars */
@@ -33,4 +43,302 @@
 }
 .xterm-viewport {
   overflow-y: auto !important;
+}
+
+/* Only the workspace owns viewport insets. Android supplies its own safe area. */
+.mobile-ssh {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  --panel: #fff;
+  --edge: #dce5ee;
+  --active: #03699e;
+}
+.dark .mobile-ssh {
+  --panel: #101929;
+  --edge: #273749;
+  --active: #59cafb;
+}
+.phone-top,
+.phone-dock {
+  display: flex;
+  align-items: center;
+  flex: none;
+  background: var(--panel);
+}
+.phone-top {
+  padding: 5px 8px 5px 14px;
+  border-bottom: 1px solid var(--edge);
+}
+.phone-top button,
+.phone-dock button {
+  display: grid;
+  place-items: center;
+  min-width: 44px;
+  min-height: 44px;
+}
+.phone-dock {
+  padding: 5px;
+  border-top: 1px solid var(--edge);
+}
+.phone-dock button {
+  flex: 1;
+  font-size: 12px;
+}
+.phone-dock button[aria-current],
+.phone-top button[aria-pressed='true'] {
+  color: var(--active);
+  font-weight: 600;
+}
+.phone-tools {
+  padding: 12px;
+  overflow: auto;
+}
+.phone-tools button,
+.phone-tools label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 16px;
+  font-size: 14px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--edge);
+}
+.phone-tools svg {
+  color: var(--active);
+  width: 19px;
+}
+.phone-tools input {
+  flex: 1;
+  min-width: 48px;
+}
+.mobile-ssh .host-row {
+  min-height: 62px;
+  font-size: 15px;
+}
+.mobile-ssh .host-row button,
+.mobile-ssh aside button {
+  min-height: 44px;
+  min-width: 44px;
+}
+.mobile-ssh .host-row button svg {
+  width: 16px;
+  height: 16px;
+}
+.mobile-ssh .host-row .font-mono {
+  font-size: 12px;
+}
+.mobile-ssh .session-tabs {
+  height: 44px;
+}
+.mobile-ssh .session-tabs > div {
+  min-height: 40px;
+}
+.mobile-ssh .session-tabs button {
+  padding: 8px;
+}
+.mobile-ssh .sftp-toolbar {
+  flex-wrap: wrap;
+}
+.mobile-ssh .sftp-toolbar span {
+  max-width: 32%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mobile-ssh .sftp-toolbar form {
+  order: 1;
+  flex-basis: 100%;
+}
+.mobile-ssh .sftp-toolbar input {
+  font-size: 15px;
+  padding: 8px;
+}
+.mobile-ssh .sftp-toolbar button {
+  min-height: 40px;
+  min-width: 38px;
+}
+.mobile-ssh .sftp-entries thead th:not(:first-child):not(:nth-child(2)) {
+  display: none;
+}
+.mobile-ssh .sftp-entries tr {
+  display: grid;
+  align-items: center;
+}
+.mobile-ssh .sftp-entries td:nth-child(4),
+.mobile-ssh .sftp-entries td:nth-child(5) {
+  display: none;
+}
+.mobile-ssh .sftp-entries td:nth-child(2) {
+  font-size: 14px;
+  padding-block: 12px;
+}
+.file-action-toggle {
+  display: none;
+}
+.mobile-ssh .sftp-entries tr {
+  grid-template-columns: 38px minmax(0, 1fr) auto 44px;
+  min-height: 52px;
+}
+.mobile-ssh .sftp-entries .file-action-cell {
+  display: contents;
+}
+.mobile-ssh .file-action-toggle {
+  display: grid;
+  place-items: center;
+  height: 44px;
+  color: var(--active);
+}
+.mobile-ssh .file-actions {
+  grid-column: 1 / -1;
+  padding: 0 8px 6px;
+  justify-content: space-evenly;
+  background: var(--panel);
+  opacity: 1;
+}
+.mobile-ssh .file-action-toggle[aria-expanded='false'] + .file-actions {
+  display: none;
+}
+.mobile-ssh .file-actions :is(button, a) {
+  display: inline-grid;
+  place-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  color: var(--active);
+}
+.mobile-ssh .file-actions :is(button, a)::after {
+  content: attr(title);
+  font-size: 11px;
+}
+.mobile-ssh .file-actions button[title="删除"] {
+  color: #e34a53;
+}
+.mobile-ssh .sftp-entries input {
+  width: 17px;
+  height: 17px;
+}
+.mobile-ssh main > .max-w-5xl {
+  width: 100%;
+  padding: 12px;
+}
+.mobile-ssh main > .max-w-5xl > div {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.mobile-ssh .xterm {
+  padding: 4px;
+}
+.mobile-ssh .terminal-keys button {
+  min-width: 44px;
+  min-height: 38px;
+  font-size: 13px;
+}
+@media (max-height: 500px) {
+  .mobile-ssh .session-tabs {
+    height: 36px;
+  }
+  .phone-top {
+    padding-block: 0;
+  }
+  .phone-top .text-xs {
+    display: none;
+  }
+  .phone-dock {
+    padding: 0;
+  }
+  .phone-dock button {
+    display: flex;
+    gap: 6px;
+    justify-content: center;
+  }
+}
+@media (pointer: coarse) {
+  .host-row > div:last-child {
+    opacity: 1;
+  }
+}
+
+.phone-top .status-indicator {
+  min-width: 8px;
+  min-height: 8px;
+  width: 8px;
+  border-radius: 50%;
+}
+.phone-top button[title='终端搜索'],
+.phone-top button[title='触控快捷按键栏'] {
+  background: none;
+}
+.phone-top button svg {
+  width: 18px;
+  height: 18px;
+}
+.mobile-ssh .terminal-keys {
+  flex-wrap: wrap;
+  max-height: 35%;
+  overflow-y: auto;
+  gap: 4px;
+  padding: 5px 6px;
+}
+.mobile-ssh .terminal-keys button {
+  flex: 1 0 auto;
+  min-width: 40px;
+  padding: 0 6px;
+  border-radius: 8px;
+}
+.mobile-ssh .terminal-keys button[aria-expanded] {
+  max-width: 72px;
+}
+.mobile-ssh .host-row .font-mono {
+  overflow-wrap: anywhere;
+}
+
+/* Android WebView can resolve the entire 100% ancestor chain to zero during
+   attachment. Anchor the app directly to the visual viewport instead. */
+html[data-android] #root {
+  position: fixed;
+  inset: 0;
+  height: auto;
+}
+html[data-android] .mobile-ssh {
+  padding: 0;
+}
+html[data-android] .phone-top {
+  min-height: 56px;
+}
+html[data-android] .phone-top .text-xs {
+  font-size: 12px;
+  line-height: 16px;
+}
+html[data-android='material'] .mobile-ssh {
+  --panel: #ddf5ec;
+  --edge: #b4d6cc;
+  --active: #006b57;
+}
+html.dark[data-android='material'] .mobile-ssh {
+  --panel: #123d35;
+  --edge: #26564a;
+  --active: #8ae3c8;
+}
+html[data-android='material'] .phone-top {
+  border: 0;
+  border-radius: 0 0 22px 22px;
+  margin-bottom: 4px;
+  color: var(--active);
+}
+html[data-android='material'] .phone-top button:not(.status-indicator) {
+  border-radius: 18px;
+  background: #00735a12;
+  margin-left: 2px;
+}
+html[data-android='miuix'] .phone-top {
+  font-size: 18px;
+  letter-spacing: -.3px;
+}
+
+html[data-android='material'] .terminal-keys button {
+  background: var(--panel);
+  border-color: var(--edge);
+  border-radius: 18px;
+  color: var(--active);
+}
+html[data-android='material'] .sftp-toolbar {
+  background: var(--panel);
 }

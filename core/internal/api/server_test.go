@@ -59,6 +59,16 @@ func TestAPIAuthHostCRUDAndBackupFlow(t *testing.T) {
 		return r
 	}
 
+	// A failed SFTP request must not look like an empty successful download.
+	for _, result := range []*httptest.ResponseRecorder{
+		authedReq(http.MethodGet, "/api/sftp/missing/download?path=/file", ""),
+		authedReq(http.MethodPost, "/api/sftp/missing/download-zip", `{"paths":["/file"]}`),
+	} {
+		if result.Code != http.StatusBadGateway || result.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("download status %d, headers %v", result.Code, result.Header())
+		}
+	}
+
 	// 3. Create host
 	rec = authedReq(http.MethodPost, "/api/hosts", `{
 		"alias": "lab-node-01",
@@ -69,7 +79,11 @@ func TestAPIAuthHostCRUDAndBackupFlow(t *testing.T) {
 		"port": 22,
 		"username": "ubuntu",
 		"auth_type": "password",
-		"password": "InitialSecret!"
+		"keep_alive_sec": 75,
+        "proxy_type": "socks5",
+        "proxy_addr": "localhost:1080",
+        "proxy_user": "lab",
+        "password": "InitialSecret!"
 	}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create host failed: %d %s", rec.Code, rec.Body.String())
@@ -100,6 +114,15 @@ func TestAPIAuthHostCRUDAndBackupFlow(t *testing.T) {
 	rawHost, err := v.GetHostByID(createResp.Host.ID)
 	if err != nil || rawHost.Password != "InitialSecret!" {
 		t.Fatalf("expected password preserved, got err=%v pwd=%q", err, rawHost.Password)
+	}
+
+	if rawHost.KeepAliveSec != 75 || rawHost.ProxyType != "socks5" || rawHost.ProxyAddr != "localhost:1080" || rawHost.ProxyUser != "lab" {
+		t.Fatal("omitted connection settings must survive a partial edit")
+	}
+	rec = authedReq(http.MethodPut, "/api/hosts/"+createResp.Host.ID, `{"proxy_type":"","proxy_addr":"","proxy_user":""}`)
+	rawHost, err = v.GetHostByID(createResp.Host.ID)
+	if rec.Code != http.StatusOK || err != nil || rawHost.ProxyAddr != "" || rawHost.Description != "Updated description" {
+		t.Fatal("explicit empty fields must clear the proxy and preserve unrelated fields")
 	}
 
 	// 5. Export encrypted backup over API

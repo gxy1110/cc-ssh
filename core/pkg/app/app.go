@@ -31,15 +31,17 @@ type Config struct {
 	IdleLockMins       int
 	KeyStore           MachineKeyStore
 	DisableWebUI       bool
+	DeviceSession      bool // mobile only, requires a supplied device keystore
 }
 
 // Instance represents a running embedded cc-ssh core (Vault + SSH + SFTP + Monitor + MCP + API).
 type Instance struct {
-	vault      *vault.Vault
-	ssh        *sshmgr.Manager
-	httpSrv    *http.Server
-	ln         net.Listener
-	listenAddr string
+	vault        *vault.Vault
+	ssh          *sshmgr.Manager
+	httpSrv      *http.Server
+	ln           net.Listener
+	listenAddr   string
+	deviceCookie string
 }
 
 // Start initializes the encrypted vault, tries auto-unlock, and starts the HTTP/WS/MCP server.
@@ -63,7 +65,8 @@ func Start(cfg Config) (*Instance, error) {
 	if cfg.KeyStore != nil {
 		v.SetMachineKeyStore(cfg.KeyStore)
 	}
-	if unlocked, err := v.TryAutoUnlock(); err != nil {
+	unlocked, err := v.TryAutoUnlock()
+	if err != nil {
 		log.Printf("auto-unlock warning: %v", err)
 	} else if unlocked {
 		log.Printf("vault auto-unlocked")
@@ -91,8 +94,25 @@ func Start(cfg Config) (*Instance, error) {
 		return nil, fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
 
+	handler := apiSrv.Handler()
+	if cfg.DeviceSession {
+		// The Android LAN toggle shares only MCP. Keep the SSH workspace local.
+		local := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+			if !net.ParseIP(ip).IsLoopback() {
+				if r.URL.Path != "/mcp" {
+					http.NotFound(w, r)
+					return
+				}
+				mcpSrv.ServeHTTP(w, r)
+				return
+			}
+			local.ServeHTTP(w, r)
+		})
+	}
 	httpSrv := &http.Server{
-		Handler:           apiSrv.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
@@ -104,6 +124,9 @@ func Start(cfg Config) (*Instance, error) {
 		listenAddr: ln.Addr().String(),
 	}
 
+	if cfg.DeviceSession && cfg.KeyStore != nil && unlocked {
+		inst.deviceCookie = apiSrv.NewSessionCookie().String()
+	}
 	go func() {
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("cc-ssh http serve error: %v", err)
@@ -111,6 +134,13 @@ func Start(cfg Config) (*Instance, error) {
 	}()
 
 	return inst, nil
+}
+
+// TakeDeviceCookie transfers the startup session to the native client once.
+func (i *Instance) TakeDeviceCookie() string {
+	cookie := i.deviceCookie
+	i.deviceCookie = ""
+	return cookie
 }
 
 // ListenAddr returns the bound host:port string.
