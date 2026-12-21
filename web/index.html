@@ -9,7 +9,10 @@
       if (params.get('embedded') === 'android') {
         document.documentElement.dataset.android = params.get('style') === 'material' ? 'material' : 'miuix';
         window.addEventListener('error', (event) => {
-          if (event.target instanceof HTMLScriptElement || event.error) document.title = 'cc-ssh:error';
+          const booted = (document.getElementById('root')?.childElementCount ?? 0) > 0;
+          if (!booted && (event.target instanceof HTMLScriptElement || event.error)) {
+            document.title = 'cc-ssh:error';
+          }
         }, true);
         localStorage.setItem('cc-ssh-theme', params.get('theme') === 'dark' ? 'dark' : 'light');
       }

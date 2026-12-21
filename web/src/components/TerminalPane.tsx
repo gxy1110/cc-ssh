@@ -87,9 +87,9 @@ export const QUICK_KEYS = [
   { label: '|', seq: '|' },
   { label: '/', seq: '/' },
   { label: '-', seq: '-' },
-  { label: 'Ctrl+R', seq: '\\x12' },
-  { label: 'Ctrl+A', seq: '\\x01' },
-  { label: 'Ctrl+E', seq: '\\x05' },
+  { label: 'Ctrl+R', seq: '\x12' },
+  { label: 'Ctrl+A', seq: '\x01' },
+  { label: 'Ctrl+E', seq: '\x05' },
 ];
 
 export const TerminalPane: React.FC<Props> = ({

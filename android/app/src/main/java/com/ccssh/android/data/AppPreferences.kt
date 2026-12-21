@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
-import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -23,7 +22,6 @@ data class AppSettings(
     val brightness: BrightnessMode = BrightnessMode.Light,
     val glass: Boolean = true,
     val pureBlack: Boolean = false,
-    val seedColor: Int = 0xFF0EA5E9.toInt(),
     val coreMode: CoreMode = CoreMode.Local,
     val lanMcpEnabled: Boolean = false,
     val remoteUrl: String = "",
@@ -57,7 +55,6 @@ object AppPreferencesCodec {
     private val KEY_BRIGHTNESS = stringPreferencesKey("brightness")
     private val KEY_GLASS = booleanPreferencesKey("glass")
     private val KEY_PURE_BLACK = booleanPreferencesKey("pure_black")
-    private val KEY_SEED = intPreferencesKey("seed_color")
     private val KEY_CORE_MODE = stringPreferencesKey("core_mode")
     private val KEY_LAN_MCP = booleanPreferencesKey("lan_mcp")
     private val KEY_REMOTE_URL = stringPreferencesKey("remote_url")
@@ -72,7 +69,6 @@ object AppPreferencesCodec {
         brightness = runCatching { BrightnessMode.valueOf(p[KEY_BRIGHTNESS] ?: BrightnessMode.Light.name) }.getOrDefault(BrightnessMode.Light),
         glass = p[KEY_GLASS] ?: true,
         pureBlack = p[KEY_PURE_BLACK] ?: false,
-        seedColor = p[KEY_SEED] ?: 0xFF0EA5E9.toInt(),
         coreMode = runCatching { CoreMode.valueOf(p[KEY_CORE_MODE] ?: CoreMode.Local.name) }.getOrDefault(CoreMode.Local),
         lanMcpEnabled = p[KEY_LAN_MCP] ?: false,
         remoteUrl = p[KEY_REMOTE_URL].orEmpty(),
@@ -87,7 +83,6 @@ object AppPreferencesCodec {
         p[KEY_BRIGHTNESS] = s.brightness.name
         p[KEY_GLASS] = s.glass
         p[KEY_PURE_BLACK] = s.pureBlack
-        p[KEY_SEED] = s.seedColor
         p[KEY_CORE_MODE] = s.coreMode.name
         p[KEY_LAN_MCP] = s.lanMcpEnabled
         p[KEY_REMOTE_URL] = s.remoteUrl

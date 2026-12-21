@@ -276,8 +276,7 @@ fun CcSshApp(
                                 immersive = mode == "focus"
                                 if (mode == "files") tab = RootTab.Files
                                 if (mode == "terminal") tab = RootTab.Terminal
-                                if (mode == "empty") {
-                                    tab = RootTab.Terminal
+                                if (mode == "empty" && tab == RootTab.Terminal) {
                                     chooseHost = true
                                 }
                             }

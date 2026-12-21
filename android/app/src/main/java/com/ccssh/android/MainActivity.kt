@@ -129,6 +129,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     activeClient = null
                     try {
+                        var lanPortFallback = false
                         val client = withContext(Dispatchers.IO) {
                             startup.withLock {
                                 localEngine?.stop()
@@ -138,6 +139,7 @@ class MainActivity : ComponentActivity() {
                                     val listen = if (current.lanMcpEnabled) "0.0.0.0:2280" else "127.0.0.1:2280"
                                     val engine = Mobile.start(dir.absolutePath, listen, BuildConfig.VERSION_NAME, AndroidKeyStoreBridge(dir))
                                     localEngine = engine
+                                    lanPortFallback = current.lanMcpEnabled && !engine.listenAddr().endsWith(":2280")
                                     CoreClient(engine.baseUrl(), engine.takeDeviceCookie())
                                 } else {
                                     val url = current.remoteUrl.toHttpUrl()
@@ -150,6 +152,13 @@ class MainActivity : ComponentActivity() {
                                     CoreClient(url.toString(), cookie, store)
                                 }
                             }
+                        }
+                        if (lanPortFallback) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "2280 端口被占用，局域网 MCP 已回退为仅本机访问",
+                                Toast.LENGTH_LONG,
+                            ).show()
                         }
                         activeClient = client
                         ready = client

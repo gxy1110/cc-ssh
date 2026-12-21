@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -216,6 +217,9 @@ func saveEditorFile(c *pkgsftp.Client, dst string, data []byte, backup bool) err
 	if err != nil {
 		return err
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("不支持直接覆盖保存符号链接，请打开其目标文件后再编辑")
+	}
 	if !info.Mode().IsRegular() || info.Size() > EditorLimit {
 		return fmt.Errorf("仅允许保存不超过 2 MiB 的普通文件")
 	}
@@ -261,7 +265,13 @@ func saveEditorFile(c *pkgsftp.Client, dst string, data []byte, backup bool) err
 			created, ok2 := st.Sys().(*pkgsftp.FileStat)
 			if ok1 && ok2 && (original.UID != created.UID || original.GID != created.GID) {
 				if err = c.Chown(temp, int(original.UID), int(original.GID)); err != nil {
-					return err
+					// Non-root users cannot change file UID on POSIX; preserve group best-effort when allowed.
+					if created.UID == 0 || !errors.Is(err, os.ErrPermission) {
+						return err
+					}
+					if original.GID != created.GID {
+						_ = c.Chown(temp, int(created.UID), int(original.GID))
+					}
 				}
 			}
 			if err = c.Chmod(temp, info.Mode().Perm()); err != nil {

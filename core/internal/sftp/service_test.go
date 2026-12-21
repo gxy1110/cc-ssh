@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -67,4 +68,12 @@ func TestEditorNeverTruncatesPreview(t *testing.T) {
 	}
 	check(file, []byte("updated"))
 	check(file+".bak", []byte("original"))
+
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(file, link); err == nil {
+		if err := saveEditorFile(client, "link", []byte("overwritten"), false); err == nil || !strings.Contains(err.Error(), "符号链接") {
+			t.Fatalf("expected symlink rejection error, got %v", err)
+		}
+		check(file, []byte("updated"))
+	}
 }

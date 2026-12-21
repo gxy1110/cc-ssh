@@ -133,8 +133,9 @@ fun TerminalWorkspacePane(
                             override fun onReceivedTitle(view: WebView, title: String?) {
                                 if (title?.startsWith("cc-ssh:") == true && sameOrigin(Uri.parse(view.url.orEmpty()))) {
                                     val state = title.removePrefix("cc-ssh:")
-                                    if (state == "error") failure = "未能加载终端组件，请重试或更新系统 WebView。"
-                                    else if (state != "loading") {
+                                    if (state == "error") {
+                                        if (!painted) failure = "未能加载终端组件，请重试或更新系统 WebView。"
+                                    } else if (state != "loading") {
                                         painted = true
                                         mode(state)
                                     }
@@ -143,7 +144,13 @@ fun TerminalWorkspacePane(
                             override fun onShowFileChooser(view: WebView, result: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                                 picker?.onReceiveValue(null)
                                 picker = result
-                                choose.launch(arrayOf("*/*"))
+                                try {
+                                    choose.launch(arrayOf("*/*"))
+                                } catch (_: android.content.ActivityNotFoundException) {
+                                    picker = null
+                                    result.onReceiveValue(null)
+                                    Toast.makeText(context, "找不到系统文件选择器", Toast.LENGTH_LONG).show()
+                                }
                                 return true
                             }
                         }
@@ -156,7 +163,7 @@ fun TerminalWorkspacePane(
                                 val path = uri.path.orEmpty()
                                 val file = when {
                                     path == "/" -> "index.html"
-                                    path.matches(Regex("/assets/[A-Za-z0-9_-]+[.](js|css)")) -> path.drop(1)
+                                    !path.contains("..") && path.matches(Regex("/assets/[A-Za-z0-9._-]+[.](js|css)")) -> path.drop(1)
                                     else -> return null
                                 }
                                 val mime = when {
