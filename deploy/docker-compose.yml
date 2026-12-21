@@ -1,0 +1,14 @@
+services:
+  cc-ssh:
+    image: ghcr.io/gxy1110/cc-ssh:latest
+    container_name: cc-ssh
+    restart: unless-stopped
+    ports:
+      - "2280:2280"
+    environment:
+      - TZ=Asia/Shanghai
+      - CC_SSH_LISTEN=0.0.0.0:2280
+      - CC_SSH_DATA_DIR=/data
+    volumes:
+      - ./data:/data
+    # 若需通过 iStoreOS 宿主机访问复杂局域网拓扑，也可改为 network_mode: host

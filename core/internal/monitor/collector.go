@@ -1,0 +1,401 @@
+package monitor
+
+import (
+	"context"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gxy1110/cc-ssh/core/internal/sshmgr"
+)
+
+// DiskMetric summarizes a mounted filesystem.
+type DiskMetric struct {
+	Filesystem string  `json:"filesystem"`
+	Mount      string  `json:"mount"`
+	TotalKB    uint64  `json:"total_kb"`
+	UsedKB     uint64  `json:"used_kb"`
+	AvailKB    uint64  `json:"avail_kb"`
+	Percent    float64 `json:"percent"`
+}
+
+// NetMetric captures per-interface counters and real-time throughput.
+type NetMetric struct {
+	Interface string  `json:"interface"`
+	RxBytes   uint64  `json:"rx_bytes"`
+	TxBytes   uint64  `json:"tx_bytes"`
+	RxBps     float64 `json:"rx_bps"`
+	TxBps     float64 `json:"tx_bps"`
+}
+
+// ProcessMetric captures a top running process.
+type ProcessMetric struct {
+	PID     string `json:"pid"`
+	User    string `json:"user"`
+	CPU     string `json:"cpu"`
+	Mem     string `json:"mem"`
+	Command string `json:"command"`
+}
+
+// ServerMetrics is the structured status payload shared by both the WebUI monitor panel
+// and the MCP get_server_status tool (strictly using HostAlias, never exposing IP).
+type ServerMetrics struct {
+	HostAlias     string          `json:"host_alias"`
+	OS            string          `json:"os"`
+	Kernel        string          `json:"kernel"`
+	Arch          string          `json:"arch"`
+	UptimeSec     float64         `json:"uptime_sec"`
+	Load1         float64         `json:"load_1"`
+	Load5         float64         `json:"load_5"`
+	Load15        float64         `json:"load_15"`
+	CPUPercent    float64         `json:"cpu_percent"`
+	CPUCores      int             `json:"cpu_cores"`
+	MemTotalKB    uint64          `json:"mem_total_kb"`
+	MemUsedKB     uint64          `json:"mem_used_kb"`
+	MemPercent    float64         `json:"mem_percent"`
+	SwapTotalKB   uint64          `json:"swap_total_kb"`
+	SwapUsedKB    uint64          `json:"swap_used_kb"`
+	Disks         []DiskMetric    `json:"disks"`
+	NetRxBps      float64         `json:"net_rx_bps"`
+	NetTxBps      float64         `json:"net_tx_bps"`
+	NetInterfaces []NetMetric     `json:"net_interfaces"`
+	TopProcesses  []ProcessMetric `json:"top_processes"`
+	CollectedAt   int64           `json:"collected_at"`
+}
+
+type cpuSample struct {
+	total uint64
+	idle  uint64
+}
+
+type hostSnapshot struct {
+	at  time.Time
+	cpu cpuSample
+	net map[string][2]uint64 // iface -> [rx, tx]
+}
+
+// Collector gathers Linux/OpenWrt/BusyBox telemetry over SSH without touching shell history.
+type Collector struct {
+	mgr  *sshmgr.Manager
+	mu   sync.Mutex
+	prev map[string]hostSnapshot
+}
+
+func NewCollector(mgr *sshmgr.Manager) *Collector {
+	return &Collector{
+		mgr:  mgr,
+		prev: make(map[string]hostSnapshot),
+	}
+}
+
+// probeScript works on GNU Linux, Alpine, and OpenWrt/iStoreOS (BusyBox).
+const probeScript = `
+echo "===UNAME==="
+uname -srm 2>/dev/null || true
+echo "===OS==="
+if [ -r /etc/os-release ]; then grep -E '^(PRETTY_NAME|NAME)=' /etc/os-release | head -n2; fi
+echo "===UPTIME==="
+cat /proc/uptime 2>/dev/null || true
+echo "===LOAD==="
+cat /proc/loadavg 2>/dev/null || true
+echo "===CPU1==="
+grep '^cpu' /proc/stat 2>/dev/null || true
+echo "===MEM==="
+cat /proc/meminfo 2>/dev/null || true
+echo "===NET==="
+cat /proc/net/dev 2>/dev/null || true
+echo "===DF==="
+df -kP 2>/dev/null || df -k 2>/dev/null || true
+echo "===PS==="
+ps -eo pid,user,%cpu,%mem,args --sort=-%cpu 2>/dev/null | head -n 9 || ps w 2>/dev/null | head -n 9 || true
+echo "===CPU2==="
+head -n1 /proc/stat 2>/dev/null || true
+`
+
+// Collect fetches and computes a real-time ServerMetrics snapshot for hostID.
+func (c *Collector) Collect(ctx context.Context, hostID, hostAlias string) (*ServerMetrics, error) {
+	res, err := c.mgr.Exec(ctx, hostID, probeScript, "", 10*time.Second, 128*1024)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	c.mu.Lock()
+	prev, hasPrev := c.prev[hostID]
+	c.mu.Unlock()
+
+	metrics, nextSnap := parseProbeOutput(hostAlias, res.Stdout, now, prev, hasPrev)
+
+	c.mu.Lock()
+	c.prev[hostID] = nextSnap
+	c.mu.Unlock()
+
+	return metrics, nil
+}
+
+func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, hasPrev bool) (*ServerMetrics, hostSnapshot) {
+	sections := splitSections(raw)
+	m := &ServerMetrics{
+		HostAlias:     hostAlias,
+		Disks:         []DiskMetric{},
+		NetInterfaces: []NetMetric{},
+		TopProcesses:  []ProcessMetric{},
+		CollectedAt:   now.Unix(),
+	}
+
+	// UNAME
+	if parts := strings.Fields(sections["UNAME"]); len(parts) >= 3 {
+		m.OS = parts[0]
+		m.Kernel = parts[1]
+		m.Arch = parts[2]
+	}
+	// OS pretty name
+	for _, line := range strings.Split(sections["OS"], "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "PRETTY_NAME=") {
+			m.OS = strings.Trim(strings.TrimPrefix(line, "PRETTY_NAME="), `"`)
+			break
+		}
+		if strings.HasPrefix(line, "NAME=") && m.OS == "" {
+			m.OS = strings.Trim(strings.TrimPrefix(line, "NAME="), `"`)
+		}
+	}
+
+	// UPTIME
+	if fields := strings.Fields(sections["UPTIME"]); len(fields) >= 1 {
+		m.UptimeSec, _ = strconv.ParseFloat(fields[0], 64)
+	}
+
+	// LOAD
+	if fields := strings.Fields(sections["LOAD"]); len(fields) >= 3 {
+		m.Load1, _ = strconv.ParseFloat(fields[0], 64)
+		m.Load5, _ = strconv.ParseFloat(fields[1], 64)
+		m.Load15, _ = strconv.ParseFloat(fields[2], 64)
+	}
+
+	// CPU
+	var cpu1, cpu2 cpuSample
+	cores := 0
+	for _, line := range strings.Split(sections["CPU1"], "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "cpu ") {
+			cpu1 = parseCPULine(line)
+		} else if strings.HasPrefix(line, "cpu") {
+			cores++
+		}
+	}
+	if cores > 0 {
+		m.CPUCores = cores
+	}
+	for _, line := range strings.Split(sections["CPU2"], "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "cpu ") {
+			cpu2 = parseCPULine(line)
+			break
+		}
+	}
+	if hasPrev && now.Sub(prev.at) <= 60*time.Second && cpu2.total > prev.cpu.total {
+		m.CPUPercent = calcCPUPercent(prev.cpu, cpu2)
+	} else if cpu2.total > cpu1.total {
+		m.CPUPercent = calcCPUPercent(cpu1, cpu2)
+	}
+
+	// MEM
+	memMap := make(map[string]uint64)
+	for _, line := range strings.Split(sections["MEM"], "\n") {
+		parts := strings.Fields(line)
+		if len(parts) >= 2 {
+			k := strings.TrimSuffix(parts[0], ":")
+			val, _ := strconv.ParseUint(parts[1], 10, 64)
+			memMap[k] = val
+		}
+	}
+	m.MemTotalKB = memMap["MemTotal"]
+	avail := memMap["MemAvailable"]
+	if avail == 0 {
+		avail = memMap["MemFree"] + memMap["Buffers"] + memMap["Cached"]
+	}
+	if m.MemTotalKB >= avail {
+		m.MemUsedKB = m.MemTotalKB - avail
+	}
+	if m.MemTotalKB > 0 {
+		m.MemPercent = round1(float64(m.MemUsedKB) * 100 / float64(m.MemTotalKB))
+	}
+	m.SwapTotalKB = memMap["SwapTotal"]
+	if m.SwapTotalKB >= memMap["SwapFree"] {
+		m.SwapUsedKB = m.SwapTotalKB - memMap["SwapFree"]
+	}
+
+	// NET
+	curNet := make(map[string][2]uint64)
+	dt := now.Sub(prev.at).Seconds()
+	useNetDelta := hasPrev && dt > 0.1 && dt <= 60
+	for _, line := range strings.Split(sections["NET"], "\n") {
+		colon := strings.Index(line, ":")
+		if colon <= 0 {
+			continue
+		}
+		iface := strings.TrimSpace(line[:colon])
+		if iface == "" || iface == "lo" {
+			continue
+		}
+		fields := strings.Fields(line[colon+1:])
+		if len(fields) < 9 {
+			continue
+		}
+		rx, _ := strconv.ParseUint(fields[0], 10, 64)
+		tx, _ := strconv.ParseUint(fields[8], 10, 64)
+		curNet[iface] = [2]uint64{rx, tx}
+
+		nm := NetMetric{
+			Interface: iface,
+			RxBytes:   rx,
+			TxBytes:   tx,
+		}
+		if useNetDelta {
+			if old, ok := prev.net[iface]; ok {
+				if rx >= old[0] {
+					nm.RxBps = math.Round(float64(rx-old[0]) / dt)
+				}
+				if tx >= old[1] {
+					nm.TxBps = math.Round(float64(tx-old[1]) / dt)
+				}
+			}
+		}
+		m.NetRxBps += nm.RxBps
+		m.NetTxBps += nm.TxBps
+		m.NetInterfaces = append(m.NetInterfaces, nm)
+	}
+	sort.Slice(m.NetInterfaces, func(i, j int) bool {
+		return m.NetInterfaces[i].Interface < m.NetInterfaces[j].Interface
+	})
+
+	// DF
+	seenMount := make(map[string]bool)
+	for i, line := range strings.Split(sections["DF"], "\n") {
+		if i == 0 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		fs := fields[0]
+		mount := fields[5]
+		if strings.HasPrefix(fs, "tmpfs") || strings.HasPrefix(fs, "devtmpfs") || strings.HasPrefix(fs, "udev") || fs == "none" {
+			continue
+		}
+		if seenMount[mount] {
+			continue
+		}
+		seenMount[mount] = true
+		total, _ := strconv.ParseUint(fields[1], 10, 64)
+		used, _ := strconv.ParseUint(fields[2], 10, 64)
+		availKB, _ := strconv.ParseUint(fields[3], 10, 64)
+		if total == 0 {
+			continue
+		}
+		pct := round1(float64(used) * 100 / float64(total))
+		m.Disks = append(m.Disks, DiskMetric{
+			Filesystem: fs,
+			Mount:      mount,
+			TotalKB:    total,
+			UsedKB:     used,
+			AvailKB:    availKB,
+			Percent:    pct,
+		})
+	}
+
+	// PS
+	for i, line := range strings.Split(sections["PS"], "\n") {
+		line = strings.TrimSpace(line)
+		if i == 0 || line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 5 {
+			cmd := strings.Join(fields[4:], " ")
+			if len(cmd) > 96 {
+				cmd = cmd[:96] + "..."
+			}
+			m.TopProcesses = append(m.TopProcesses, ProcessMetric{
+				PID:     fields[0],
+				User:    fields[1],
+				CPU:     fields[2],
+				Mem:     fields[3],
+				Command: cmd,
+			})
+		}
+	}
+
+	finalCPU := cpu2
+	if finalCPU.total == 0 {
+		finalCPU = cpu1
+	}
+	return m, hostSnapshot{
+		at:  now,
+		cpu: finalCPU,
+		net: curNet,
+	}
+}
+
+func splitSections(raw string) map[string]string {
+	res := make(map[string]string)
+	var curKey string
+	var buf []string
+	flush := func() {
+		if curKey != "" {
+			res[curKey] = strings.TrimSpace(strings.Join(buf, "\n"))
+		}
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "===") && strings.HasSuffix(trimmed, "===") && len(trimmed) > 6 {
+			flush()
+			curKey = strings.TrimSuffix(strings.TrimPrefix(trimmed, "==="), "===")
+			buf = nil
+			continue
+		}
+		buf = append(buf, line)
+	}
+	flush()
+	return res
+}
+
+func parseCPULine(line string) cpuSample {
+	fields := strings.Fields(line)
+	if len(fields) < 5 {
+		return cpuSample{}
+	}
+	var total, idle uint64
+	for i := 1; i < len(fields); i++ {
+		v, _ := strconv.ParseUint(fields[i], 10, 64)
+		total += v
+		if i == 4 || i == 5 { // idle + iowait
+			idle += v
+		}
+	}
+	return cpuSample{total: total, idle: idle}
+}
+
+func calcCPUPercent(a, b cpuSample) float64 {
+	dt := float64(b.total - a.total)
+	if dt <= 0 {
+		return 0
+	}
+	di := float64(b.idle - a.idle)
+	pct := (1.0 - di/dt) * 100.0
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return round1(pct)
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}

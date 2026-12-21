@@ -1,0 +1,36 @@
+# Local build artifacts & caches
+bin/
+dist/
+*.exe
+*.aar
+*.apk
+*.aab
+*.db
+*.db-wal
+*.db-shm
+*.ccssh
+*.key
+.env
+.env.*
+
+# Node / Web
+web/node_modules/
+web/dist/
+core/webembed/dist/*
+!core/webembed/dist/.gitkeep
+!core/webembed/dist/index.html
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Credentials / Tokens (never commit!)
+*token*.txt
+*.pem
+*.ppk
+id_rsa*
+id_ed25519*
+data/

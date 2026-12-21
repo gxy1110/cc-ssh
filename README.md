@@ -1,0 +1,86 @@
+# cc-ssh
+
+全平台 SSH 客户端与内置零凭证暴露 MCP（Model Context Protocol）网关。
+
+* **零明文暴露**：不在提示词输入框或明文配置文件中放置任何服务器 IP、端口、账号、密码或私钥。所有连接信息存入本地 **AES-256-GCM + Argon2id** 加密库。
+* **严格别名隔离**：AI 智能体通过 MCP 仅可见脱敏后的主机别名（如 `istoreos-home`）、分组、标签与备注，命令回显中的已知密码/私钥自动脱敏为 `[REDACTED]`。
+* **主力级 SSH 客户端**：多级跳板机（ProxyJump）、SOCKS5/HTTP 代理、断线自动重连、多标签分屏终端、一体化 SFTP + CodeMirror 6 在线编辑器、FinalShell 风格实时系统监控侧栏、命令片段与广播输入、AI 活跃会话实时围观与人工一键接管。
+* **多平台路线**：
+  * **Phase 1（当前）**：Go 统一核心 + 完整 WebUI + Linux / iStoreOS（多架构静态单二进制 + `pm2` + GHCR 多架构 Docker 镜像）+ MCP（Streamable HTTP & `stdio`/`bridge`）
+  * **Phase 2**：Windows Wails 桌面端（复用 WebUI + Windows 凭证管理器自动解锁 + 系统托盘）
+  * **Phase 3**：Android 客户端（Kotlin Jetpack Compose + `android-designkit` + `gomobile` 复用 Go 核心 + Android Keystore 指纹解锁）
+
+---
+
+## 快速部署（Linux / iStoreOS）
+
+### 方式一：Docker Compose（推荐用于 iStoreOS）
+
+```bash
+cd deploy
+docker compose up -d
+```
+
+默认监听 `http://<你的设备IP>:2280`，打开浏览器设置主密码即可使用。
+
+### 方式二：纯静态单二进制 + pm2
+
+从 [GitHub Releases](https://github.com/gxy1110/cc-ssh/releases) 下载对应架构（`linux-amd64` 或 `linux-arm64`）的二进制文件，放到 `/opt/cc-ssh/cc-ssh` 并赋予可执行权限：
+
+```bash
+chmod +x /opt/cc-ssh/cc-ssh
+pm2 start deploy/pm2/ecosystem.config.js
+pm2 save
+```
+
+---
+
+## 接入 AI 智能体（MCP）
+
+1. 在 WebUI 的 **MCP 管理**页面创建一个 Agent Token（可限定允许访问的主机别名/标签和工具范围）。
+2. 为需要开放给 AI 的主机打开 **允许 AI 访问** 开关。
+
+### Streamable HTTP（Antigravity / Claude Code / Cursor 等）
+
+```json
+{
+  "mcpServers": {
+    "cc-ssh": {
+      "url": "http://127.0.0.1:2280/mcp",
+      "headers": {
+        "Authorization": "Bearer ccssh_YOUR_TOKEN"
+      }
+    }
+  }
+}
+```
+
+### Stdio Bridge（兼容仅支持 stdio 的 MCP 客户端）
+
+```json
+{
+  "mcpServers": {
+    "cc-ssh": {
+      "command": "cc-ssh",
+      "args": ["mcp", "bridge", "--url", "http://192.168.1.2:2280/mcp"],
+      "env": {
+        "CC_SSH_MCP_TOKEN": "ccssh_YOUR_TOKEN"
+      }
+    }
+  }
+}
+```
+
+---
+
+## 仓库结构
+
+```text
+cc-ssh/
+├── core/       # Go 统一核心引擎（Vault / SSH / SFTP / Monitor / MCP / API）
+├── web/        # React + TypeScript + Vite + Tailwind + xterm.js + CodeMirror 6
+├── desktop/    # Phase 2: Windows Wails 客户端
+├── android/    # Phase 3: Android Compose 客户端
+├── deploy/     # Dockerfile / docker-compose.yml / pm2 配置
+└── .github/    # GitHub Actions CI & 多平台自动发布工作流
+```

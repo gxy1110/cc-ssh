@@ -1,0 +1,335 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Folder,
+  FileText,
+  ArrowUp,
+  RefreshCw,
+  FolderPlus,
+  Upload,
+  Download,
+  Pencil,
+  Trash2,
+  Shield,
+  Home,
+  Loader2,
+} from 'lucide-react';
+import { api } from '../api';
+import type { FileEntry } from '../types';
+
+interface Props {
+  hostId: string | null;
+  hostAlias?: string;
+  onEditFile: (hostId: string, hostAlias: string, filePath: string) => void;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export const SftpPanel: React.FC<Props> = ({ hostId, hostAlias, onEditFile }) => {
+  const [curPath, setCurPath] = useState('');
+  const [pathInput, setPathInput] = useState('');
+  const [entries, setEntries] = useState<FileEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [error, setError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const loadDir = async (targetHostId: string, dirPath: string) => {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await api.sftpList(targetHostId, dirPath);
+      setCurPath(res.path);
+      setPathInput(res.path);
+      setEntries(res.entries);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载目录失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!hostId) {
+      setEntries([]);
+      setCurPath('');
+      setPathInput('');
+      setError('');
+      return;
+    }
+    void loadDir(hostId, '');
+  }, [hostId]);
+
+  if (!hostId) {
+    return (
+      <div className="h-full flex items-center justify-center text-xs text-slate-500">
+        打开任意服务器终端后，此处将同步显示 SFTP 文件管理器（支持拖拽上传与 CodeMirror 在线编辑）
+      </div>
+    );
+  }
+
+  const goParent = () => {
+    if (!curPath || curPath === '/') return;
+    const parts = curPath.replace(/\/+$/, '').split('/');
+    parts.pop();
+    const parent = parts.length <= 1 ? '/' : parts.join('/');
+    void loadDir(hostId, parent);
+  };
+
+  const handleUploadFiles = async (files: FileList | File[]) => {
+    if (!files || files.length === 0) return;
+    setUploading(true);
+    setError('');
+    try {
+      await api.sftpUpload(hostId, curPath || '.', files);
+      await loadDir(hostId, curPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '上传失败');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleMkdir = async () => {
+    const name = window.prompt('新建文件夹名称');
+    if (!name?.trim()) return;
+    const next = curPath === '/' ? `/${name.trim()}` : `${curPath}/${name.trim()}`;
+    try {
+      await api.sftpMkdir(hostId, next);
+      await loadDir(hostId, curPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建目录失败');
+    }
+  };
+
+  const handleRename = async (entry: FileEntry) => {
+    const newName = window.prompt('重命名为', entry.name);
+    if (!newName?.trim() || newName.trim() === entry.name) return;
+    const base = curPath === '/' ? '' : curPath;
+    try {
+      await api.sftpRename(hostId, entry.path, `${base}/${newName.trim()}`);
+      await loadDir(hostId, curPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重命名失败');
+    }
+  };
+
+  const handleChmod = async (entry: FileEntry) => {
+    const mode = window.prompt(`修改 ${entry.name} 权限（八进制，如 0644 / 0755）`, entry.perm_octal);
+    if (!mode?.trim()) return;
+    try {
+      await api.sftpChmod(hostId, entry.path, mode.trim());
+      await loadDir(hostId, curPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '修改权限失败');
+    }
+  };
+
+  const handleDelete = async (entry: FileEntry) => {
+    if (!window.confirm(`确认删除 ${entry.is_dir ? '目录及其所有内容' : '文件'} "${entry.path}"？`)) return;
+    try {
+      await api.sftpRemove(hostId, entry.path);
+      await loadDir(hostId, curPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除失败');
+    }
+  };
+
+  return (
+    <div
+      className={`h-full flex flex-col min-h-0 text-xs relative ${dragOver ? 'ring-2 ring-sky-500 ring-inset' : ''}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        if (e.dataTransfer.files.length > 0) {
+          void handleUploadFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      {/* Toolbar */}
+      <div className="flex items-center gap-1.5 px-2.5 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 shrink-0">
+        <button
+          onClick={() => void loadDir(hostId, '')}
+          title="主目录"
+          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+        >
+          <Home className="w-3.5 h-3.5" />
+        </button>
+        <button
+          onClick={goParent}
+          title="上级目录"
+          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+        >
+          <ArrowUp className="w-3.5 h-3.5" />
+        </button>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void loadDir(hostId, pathInput);
+          }}
+          className="flex-1 min-w-0"
+        >
+          <input
+            value={pathInput}
+            onChange={(e) => setPathInput(e.target.value)}
+            className="w-full font-mono text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-500"
+          />
+        </form>
+        <button
+          onClick={() => void loadDir(hostId, curPath)}
+          title="刷新"
+          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+        </button>
+        <button
+          onClick={handleMkdir}
+          title="新建文件夹"
+          className="p-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+        >
+          <FolderPlus className="w-3.5 h-3.5" />
+        </button>
+        <button
+          onClick={() => fileInputRef.current?.click()}
+          disabled={uploading}
+          title="上传文件（也支持直接拖拽文件到此面板）"
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-sky-500/15 hover:bg-sky-500/25 text-sky-600 dark:text-sky-400 font-medium cursor-pointer"
+        >
+          {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+          上传
+        </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files) void handleUploadFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+      </div>
+
+      {error && (
+        <div className="px-3 py-1 bg-rose-500/10 text-rose-400 border-b border-rose-500/20 text-[11px]">{error}</div>
+      )}
+
+      {/* File Table */}
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        <table className="w-full text-left border-collapse">
+          <thead className="sticky top-0 bg-slate-100/95 dark:bg-slate-900/95 text-[11px] text-slate-500 border-b border-slate-200 dark:border-slate-800">
+            <tr>
+              <th className="py-1.5 px-3 font-medium">名称</th>
+              <th className="py-1.5 px-2 font-medium w-24">大小</th>
+              <th className="py-1.5 px-2 font-medium w-20">权限</th>
+              <th className="py-1.5 px-2 font-medium w-36 hidden sm:table-cell">修改时间</th>
+              <th className="py-1.5 px-3 font-medium w-32 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
+            {entries.map((e) => (
+              <tr
+                key={e.path}
+                onDoubleClick={() => {
+                  if (e.is_dir) void loadDir(hostId, e.path);
+                  else onEditFile(hostId, hostAlias || '', e.path);
+                }}
+                className="hover:bg-slate-100/80 dark:hover:bg-slate-800/40 group cursor-pointer"
+              >
+                <td className="py-1.5 px-3">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {e.is_dir ? (
+                      <Folder className="w-4 h-4 text-amber-400 shrink-0" />
+                    ) : (
+                      <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+                    )}
+                    <span className="truncate font-mono text-slate-800 dark:text-slate-200">{e.name}</span>
+                  </div>
+                </td>
+                <td className="py-1.5 px-2 font-mono text-slate-500">{e.is_dir ? '-' : formatSize(e.size)}</td>
+                <td className="py-1.5 px-2 font-mono text-slate-500">{e.perm_octal}</td>
+                <td className="py-1.5 px-2 font-mono text-slate-500 hidden sm:table-cell">
+                  {new Date(e.mod_time * 1000).toLocaleString()}
+                </td>
+                <td className="py-1.5 px-3 text-right">
+                  <div className="inline-flex items-center gap-1 opacity-75 group-hover:opacity-100">
+                    {!e.is_dir && (
+                      <>
+                        <button
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onEditFile(hostId, hostAlias || '', e.path);
+                          }}
+                          title="在线编辑 (CodeMirror)"
+                          className="p-1 rounded hover:bg-sky-500/20 text-sky-500 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <a
+                          href={api.sftpDownloadUrl(hostId, e.path)}
+                          onClick={(ev) => ev.stopPropagation()}
+                          title="下载"
+                          className="p-1 rounded hover:bg-emerald-500/20 text-emerald-500"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                      </>
+                    )}
+                    <button
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void handleChmod(e);
+                      }}
+                      title="修改权限"
+                      className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 cursor-pointer"
+                    >
+                      <Shield className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void handleRename(e);
+                      }}
+                      title="重命名"
+                      className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 cursor-pointer"
+                    >
+                      Aa
+                    </button>
+                    <button
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        void handleDelete(e);
+                      }}
+                      title="删除"
+                      className="p-1 rounded hover:bg-rose-500/20 text-rose-400 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {dragOver && (
+        <div className="absolute inset-0 bg-sky-500/15 backdrop-blur-[1px] flex items-center justify-center pointer-events-none">
+          <div className="rounded-xl bg-slate-900/90 text-sky-300 px-4 py-2 text-sm font-medium border border-sky-500/40">
+            松开鼠标即可上传到 {curPath || '~'}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
