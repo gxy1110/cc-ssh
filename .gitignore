@@ -33,4 +33,5 @@ Thumbs.db
 *.ppk
 id_rsa*
 id_ed25519*
-data/
+/data/
+/deploy/data/
