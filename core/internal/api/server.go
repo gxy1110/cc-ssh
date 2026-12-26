@@ -112,6 +112,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/hosts/{id}", s.requireAuth(s.handleSaveHost))
 	mux.HandleFunc("DELETE /api/hosts/{id}", s.requireAuth(s.handleDeleteHost))
 	mux.HandleFunc("POST /api/hosts/{id}/test", s.requireAuth(s.handleTestHost))
+	mux.HandleFunc("POST /api/hosts/{id}/exec", s.requireAuth(s.handleExecHost))
 
 	// PTY Sessions & Live AI Watch/Takeover.
 	mux.HandleFunc("GET /api/sessions", s.requireAuth(s.handleListSessions))
@@ -550,6 +551,71 @@ func (s *Server) handleTestHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res := s.ssh.TestConnection(r.Context(), id)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleExecHost(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	id := r.PathValue("id")
+	h, err := s.vault.GetHostByIDForUser(u.userID, id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "host not found")
+		return
+	}
+	var body struct {
+		Command    string `json:"command"`
+		Cwd        string `json:"cwd"`
+		TimeoutSec int    `json:"timeout_sec"`
+	}
+	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Command) == "" {
+		writeErr(w, http.StatusBadRequest, "command is required")
+		return
+	}
+	timeout := time.Duration(body.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	} else if timeout > 120*time.Second {
+		timeout = 120 * time.Second
+	}
+	res, execErr := s.ssh.Exec(r.Context(), h.ID, body.Command, body.Cwd, timeout, 128*1024)
+	status := "ok"
+	if execErr != nil {
+		status = "error"
+	} else if res != nil && res.ExitCode != 0 {
+		status = "exit_" + strconv.Itoa(res.ExitCode)
+	}
+	detail := strings.TrimSpace(body.Command)
+	if len(detail) > 120 {
+		detail = detail[:120] + "..."
+	}
+	var durMs int64
+	if res != nil {
+		durMs = res.DurationMs
+	}
+	_ = s.vault.AddAudit(vault.AuditEntry{
+		UserID:     u.userID,
+		ActorType:  "human",
+		ActorName:  u.username,
+		HostAlias:  h.Alias,
+		Action:     "exec_snippet",
+		Detail:     detail,
+		Status:     status,
+		DurationMs: durMs,
+	})
+	if execErr != nil {
+		if res != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"stdout":      res.Stdout,
+				"stderr":      strings.TrimSpace(res.Stderr + "\n" + execErr.Error()),
+				"exit_code":   res.ExitCode,
+				"truncated":   res.Truncated,
+				"duration_ms": res.DurationMs,
+			})
+			return
+		}
+		writeErr(w, http.StatusBadGateway, execErr.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -1102,10 +1168,17 @@ func (s *Server) handleMonitorWS(w http.ResponseWriter, r *http.Request) {
 		return conn.WriteJSON(m)
 	}
 
+	intervalMs, _ := strconv.Atoi(r.URL.Query().Get("interval_ms"))
+	if intervalMs < 1000 {
+		intervalMs = 2000
+	} else if intervalMs > 10000 {
+		intervalMs = 10000
+	}
+
 	if err := push(); err != nil {
 		return
 	}
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(time.Duration(intervalMs) * time.Millisecond)
 	defer ticker.Stop()
 
 	for {

@@ -1,54 +1,54 @@
 package com.ccssh.android
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.key
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import com.ccssh.android.data.AppSettings
-import com.ccssh.android.ui.VaultLockScreen
-import dev.daji.designkit.core.theme.DkTheme
-import androidx.compose.foundation.isSystemInDarkTheme
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import java.security.MessageDigest
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import com.ccssh.android.core.AndroidKeyStoreBridge
+import com.ccssh.android.core.CcSshCoreService
 import com.ccssh.android.core.CoreClient
+import com.ccssh.android.core.CoreRuntime
+import com.ccssh.android.core.KeepAliveHelper
 import com.ccssh.android.data.AppPreferencesCodec
+import com.ccssh.android.data.AppSettings
 import com.ccssh.android.data.CoreMode
 import com.ccssh.android.data.appPrefsStore
+import com.ccssh.android.ui.VaultLockScreen
+import dev.daji.designkit.core.theme.DkTheme
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import mobile.Engine
-import mobile.Mobile
-import java.io.File
 import java.io.IOException
 
 class MainActivity : ComponentActivity() {
     private fun mcpEndpoint(settings: AppSettings, client: CoreClient): String {
         if (settings.coreMode == CoreMode.Local && settings.lanMcpEnabled &&
-            localEngine?.listenAddr()?.endsWith(":2280") == true) {
+            CoreRuntime.activeListenAddr()?.endsWith(":2280") == true
+        ) {
             val cm = getSystemService(android.net.ConnectivityManager::class.java)
             val address = cm.getLinkProperties(cm.activeNetwork)?.linkAddresses
                 ?.map { it.address }?.firstOrNull { it is java.net.Inet4Address && it.isSiteLocalAddress }
@@ -57,10 +57,22 @@ class MainActivity : ComponentActivity() {
         return client.baseUrl + "/mcp"
     }
 
-    private companion object { val startup = Mutex() }
-    private var localEngine: Engine? = null
     private var activeClient: CoreClient? = null
     private var pendingBackupPassword: String = ""
+    private val openTerminalSignal = MutableStateFlow(0)
+    private val importRefreshSignal = MutableStateFlow(0)
+    private val permissionRefreshSignal = MutableStateFlow(0)
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        permissionRefreshSignal.value += 1
+        if (granted) {
+            Toast.makeText(this, "已开启后台保活通知权限", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "未授予通知权限，后台实况与保活通知可能不可见", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private val exportBackupLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -95,6 +107,7 @@ class MainActivity : ComponentActivity() {
                     contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
                 } ?: error("无法读取备份文件")
                 val (hCount, sCount) = client.importBackup(raw, pwd, "merge")
+                importRefreshSignal.value += 1
                 Toast.makeText(this@MainActivity, "恢复成功：$hCount 台主机，$sCount 条片段", Toast.LENGTH_LONG).show()
             }.onFailure {
                 Toast.makeText(this@MainActivity, "导入失败: ${it.message}", Toast.LENGTH_LONG).show()
@@ -102,9 +115,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(CcSshCoreService.EXTRA_OPEN_TERMINAL, false)) {
+            openTerminalSignal.value += 1
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        permissionRefreshSignal.value += 1
+    }
+
+    fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !KeepAliveHelper.hasNotificationPermission(this)) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            KeepAliveHelper.openPromotedOrNotificationSettings(this)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (intent?.getBooleanExtra(CcSshCoreService.EXTRA_OPEN_TERMINAL, false) == true) {
+            openTerminalSignal.value += 1
+        }
 
         val settingsFlow = appPrefsStore.data
             .catch { cause ->
@@ -116,52 +153,39 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by settingsFlow.collectAsStateWithLifecycle(initialValue = null)
             val current = settings ?: return@setContent
+            val openTerminalTick by openTerminalSignal.collectAsStateWithLifecycle()
+            val importRefreshTick by importRefreshSignal.collectAsStateWithLifecycle()
+            val permissionRefreshTick by permissionRefreshSignal.collectAsStateWithLifecycle()
 
             val updateSettings: ((AppSettings) -> AppSettings) -> Unit = { transform ->
                 lifecycleScope.launch {
                     appPrefsStore.edit { p -> AppPreferencesCodec.write(p, transform(AppPreferencesCodec.read(p))) }
                 }
             }
-            var retry by remember { mutableStateOf(0) }
+            var retry by remember { mutableIntStateOf(0) }
             key(current.coreMode, current.lanMcpEnabled, current.remoteUrl, retry) {
                 var ready by remember { mutableStateOf<CoreClient?>(null) }
                 var error by remember { mutableStateOf<String?>(null) }
                 LaunchedEffect(Unit) {
                     activeClient = null
                     try {
-                        var lanPortFallback = false
-                        val client = withContext(Dispatchers.IO) {
-                            startup.withLock {
-                                localEngine?.stop()
-                                localEngine = null
-                                if (current.coreMode == CoreMode.Local) {
-                                    val dir = File(filesDir, "vault_data").apply { mkdirs() }
-                                    val listen = if (current.lanMcpEnabled) "0.0.0.0:2280" else "127.0.0.1:2280"
-                                    val engine = Mobile.start(dir.absolutePath, listen, BuildConfig.VERSION_NAME, AndroidKeyStoreBridge(dir))
-                                    localEngine = engine
-                                    lanPortFallback = current.lanMcpEnabled && !engine.listenAddr().endsWith(":2280")
-                                    CoreClient(engine.baseUrl(), engine.takeDeviceCookie())
-                                } else {
-                                    val url = current.remoteUrl.toHttpUrl()
-                                    require(url.username.isBlank() && url.password.isBlank() && url.encodedPath == "/" &&
-                                        url.query == null && url.fragment == null) { "请输入网关根地址" }
-                                    val id = MessageDigest.getInstance("SHA-256").digest(url.toString().toByteArray())
-                                        .joinToString("") { "%02x".format(it) }
-                                    val store = AndroidKeyStoreBridge(File(filesDir, "sessions/$id"))
-                                    val cookie = runCatching { String(store.readKey()) }.getOrDefault("")
-                                    CoreClient(url.toString(), cookie, store)
-                                }
-                            }
-                        }
-                        if (lanPortFallback) {
+                        val acquired = CoreRuntime.acquire(
+                            appContext = applicationContext,
+                            mode = current.coreMode,
+                            lanMcpEnabled = current.lanMcpEnabled,
+                            remoteUrl = current.remoteUrl,
+                            versionName = BuildConfig.VERSION_NAME,
+                            forceRestart = retry > 0,
+                        )
+                        if (acquired.lanPortFallback) {
                             Toast.makeText(
                                 this@MainActivity,
                                 "2280 端口被占用，局域网 MCP 已回退为仅本机访问",
                                 Toast.LENGTH_LONG,
                             ).show()
                         }
-                        activeClient = client
-                        ready = client
+                        activeClient = acquired.client
+                        ready = acquired.client
                     } catch (e: Exception) {
                         error = e.message ?: "无法打开 SSH 主机库"
                     }
@@ -171,13 +195,23 @@ class MainActivity : ComponentActivity() {
                     DkTheme(uiMode = current.style, config = current.themeConfig(isSystemInDarkTheme())) {
                         if (error == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
-                        } else VaultLockScreen(null, error, current, updateSettings,
-                            onUnlock = { _, _, _, _ -> }, onRetryConnect = { retry++ })
+                        } else VaultLockScreen(
+                            status = null,
+                            errorMessage = error,
+                            settings = current,
+                            onChangeSettings = updateSettings,
+                            onUnlock = { _, _, _, _ -> },
+                            onRetryConnect = { retry++ },
+                        )
                     }
                 } else CcSshApp(
                     settings = current,
                     client = client,
                     mcpUrl = mcpEndpoint(current, client),
+                    openTerminalSignal = openTerminalTick,
+                    importRefreshSignal = importRefreshTick,
+                    permissionRefreshSignal = permissionRefreshTick,
+                    onRequestNotificationPermission = ::requestNotificationPermission,
                     onChangeSettings = updateSettings,
                     onExportBackup = { pwd ->
                         pendingBackupPassword = pwd
@@ -193,15 +227,5 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-    }
-
-    override fun onDestroy() {
-        CoroutineScope(Dispatchers.IO).launch {
-            startup.withLock {
-                try { localEngine?.stop() } catch (_: Exception) { /* Already closed. */ }
-                localEngine = null
-            }
-        }
-        super.onDestroy()
     }
 }

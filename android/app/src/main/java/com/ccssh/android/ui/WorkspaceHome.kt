@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -19,27 +20,36 @@ fun WorkspaceHome(
     settings: AppSettings,
     opening: String?,
     hasActiveTerminal: Boolean,
+    keepAliveActive: Boolean,
     listState: LazyListState = rememberLazyListState(),
     chromeState: DkChromeState?,
     onHosts: () -> Unit,
+    onOpenSnippets: () -> Unit,
     onHost: (HostDto) -> Unit,
     onResume: (String) -> Unit,
     onCloseSession: (String) -> Unit,
+    onCloseAllSessions: () -> Unit,
     onReopenTerminal: () -> Unit,
 ) {
     val colors = dkColors()
-    val live = sessions.filter { it.ownerType == "human" && !it.closed }
-    val ordered = hosts.sortedWith(
-        compareBy<HostDto> { settings.hostKey(it.id) !in settings.favorites }
-            .thenBy { settings.recent.indexOf(settings.hostKey(it.id)).let { pos -> if (pos < 0) Int.MAX_VALUE else pos } },
-    )
+    val live = remember(sessions) { sessions.filter { it.ownerType == "human" && !it.closed } }
+    val ordered = remember(hosts, settings.favorites, settings.recent) { sortHostsForDisplay(hosts, settings) }
 
     DkScreen(
         title = "SSH 终端",
-        subtitle = if (live.isNotEmpty()) "${live.size} 个运行中会话 · 进入终端自动全屏" else "选择服务器启动全屏终端会话",
+        subtitle = buildString {
+            append(if (live.isNotEmpty()) "${live.size} 个运行中会话 · 进入终端自动全屏" else "选择服务器启动全屏终端会话")
+            if (keepAliveActive) append(" · 后台保活中")
+        },
         listState = listState,
         chromeState = chromeState,
         actions = {
+            DkIconButton(
+                imageVector = CcSshIcons.snippet,
+                contentDescription = "命令片段库",
+                onClick = onOpenSnippets,
+                tint = colors.onBackground,
+            )
             DkIconButton(
                 imageVector = CcSshIcons.hosts,
                 contentDescription = "管理主机",
@@ -59,9 +69,9 @@ fun WorkspaceHome(
                     Column(Modifier.weight(1f)) {
                         DkText("返回当前终端工作区", style = DkTextStyle.Subtitle, color = colors.onPrimaryContainer)
                         DkText(
-                            "${live.size} 个后台会话持续保持连接",
+                            "${live.size} 个会话后台持续保持连接",
                             style = DkTextStyle.Caption,
-                            color = colors.onPrimaryContainer.copy(alpha = 0.8f),
+                            color = colors.onPrimaryContainer.copy(alpha = 0.82f),
                         )
                     }
                     DkButton(text = "进入", onClick = onReopenTerminal)
@@ -94,6 +104,15 @@ fun WorkspaceHome(
                             )
                         }
                     }
+                }
+                if (live.size > 1) {
+                    DkButton(
+                        text = "断开全部 ${live.size} 个会话",
+                        variant = DkButtonVariant.Tonal,
+                        leadingIcon = CcSshIcons.close,
+                        onClick = onCloseAllSessions,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }

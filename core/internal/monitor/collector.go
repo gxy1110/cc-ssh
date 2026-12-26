@@ -103,10 +103,10 @@ echo "===LOAD==="
 cat /proc/loadavg 2>/dev/null || true
 echo "===CPU1==="
 grep '^cpu' /proc/stat 2>/dev/null || true
+echo "===NET1==="
+cat /proc/net/dev 2>/dev/null || true
 echo "===MEM==="
 cat /proc/meminfo 2>/dev/null || true
-echo "===NET==="
-cat /proc/net/dev 2>/dev/null || true
 echo "===DF==="
 df -kP 2>/dev/null || df -k 2>/dev/null || true
 echo "===PS==="
@@ -117,8 +117,12 @@ else
   echo "PS_FMT=BUSYBOX"
   (ps w 2>/dev/null || ps 2>/dev/null) | grep -v '\[.*\]$' | head -n 12
 fi
+echo "===NET2==="
+cat /proc/net/dev 2>/dev/null || true
 echo "===CPU2==="
 head -n1 /proc/stat 2>/dev/null || true
+echo "===UPTIME2==="
+cat /proc/uptime 2>/dev/null || true
 `
 
 // Collect fetches and computes a real-time ServerMetrics snapshot for hostID.
@@ -298,36 +302,42 @@ func parseProbeOutput(hostAlias, raw string, now time.Time, prev hostSnapshot, h
 	}
 
 	// NET (filter out Docker/virtual bridges to prevent double counting)
-	curNet := make(map[string][2]uint64)
+	net1Map := parseNetDev(sections["NET1"])
+	netEndSection := sections["NET2"]
+	if netEndSection == "" {
+		netEndSection = sections["NET"]
+	}
+	curNet := parseNetDev(netEndSection)
+
+	var uptime2 float64
+	if fields := strings.Fields(sections["UPTIME2"]); len(fields) >= 1 {
+		uptime2, _ = strconv.ParseFloat(fields[0], 64)
+	}
+
 	dt := now.Sub(prev.at).Seconds()
+	baseNet := prev.net
 	useNetDelta := hasPrev && dt > 0.1 && dt <= 60
+	if !useNetDelta && len(net1Map) > 0 && uptime2 > m.UptimeSec {
+		inlineDt := uptime2 - m.UptimeSec
+		if inlineDt >= 0.02 {
+			dt = inlineDt
+			baseNet = net1Map
+			useNetDelta = true
+		}
+	}
+
 	var physRx, physTx, fallbackRx, fallbackTx float64
 	hasPhys := false
 
-	for _, line := range strings.Split(sections["NET"], "\n") {
-		colon := strings.Index(line, ":")
-		if colon <= 0 {
-			continue
-		}
-		iface := strings.TrimSpace(line[:colon])
-		if isVirtualNetIface(iface) {
-			continue
-		}
-		fields := strings.Fields(line[colon+1:])
-		if len(fields) < 9 {
-			continue
-		}
-		rx, _ := strconv.ParseUint(fields[0], 10, 64)
-		tx, _ := strconv.ParseUint(fields[8], 10, 64)
-		curNet[iface] = [2]uint64{rx, tx}
-
+	for iface, pair := range curNet {
+		rx, tx := pair[0], pair[1]
 		nm := NetMetric{
 			Interface: iface,
 			RxBytes:   rx,
 			TxBytes:   tx,
 		}
 		if useNetDelta {
-			if old, ok := prev.net[iface]; ok {
+			if old, ok := baseNet[iface]; ok {
 				if rx >= old[0] {
 					nm.RxBps = math.Round(float64(rx-old[0]) / dt)
 				}
@@ -501,6 +511,31 @@ func splitSections(raw string) map[string]string {
 		buf = append(buf, line)
 	}
 	flush()
+	return res
+}
+
+func parseNetDev(section string) map[string][2]uint64 {
+	res := make(map[string][2]uint64)
+	if section == "" {
+		return res
+	}
+	for _, line := range strings.Split(section, "\n") {
+		colon := strings.Index(line, ":")
+		if colon <= 0 {
+			continue
+		}
+		iface := strings.TrimSpace(line[:colon])
+		if isVirtualNetIface(iface) {
+			continue
+		}
+		fields := strings.Fields(line[colon+1:])
+		if len(fields) < 9 {
+			continue
+		}
+		rx, _ := strconv.ParseUint(fields[0], 10, 64)
+		tx, _ := strconv.ParseUint(fields[8], 10, 64)
+		res[iface] = [2]uint64{rx, tx}
+	}
 	return res
 }
 

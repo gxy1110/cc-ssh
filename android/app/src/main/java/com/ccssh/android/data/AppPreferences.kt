@@ -20,6 +20,7 @@ enum class BrightnessMode { Light, Dark, System }
 enum class CoreMode { Local, Remote }
 
 private const val DEFAULT_MATERIAL_SEED = 0xFF2196F3.toInt()
+val REFRESH_INTERVAL_OPTIONS = listOf(1, 2, 3, 5, 10)
 
 data class AppSettings(
     val style: DkUiMode = DkUiMode.Miuix,
@@ -37,6 +38,11 @@ data class AppSettings(
     val recent: List<String> = emptyList(),
     val rememberDevice: Boolean = true,
     val lastUsername: String = "admin",
+    val refreshIntervalSec: Int = 3,
+    val alwaysKeepAlive: Boolean = false,
+    val keepAliveWakeLock: Boolean = false,
+    val sftpShowHidden: Boolean = true,
+    val sftpSortBy: String = "name",
 ) {
     fun hostKey(id: String) = (if (coreMode == CoreMode.Local) "local" else remoteUrl) + "#" + id
 
@@ -82,6 +88,11 @@ object AppPreferencesCodec {
     private val KEY_LAN_MCP = booleanPreferencesKey("lan_mcp")
     private val KEY_REMOTE_URL = stringPreferencesKey("remote_url")
     private val KEY_LAST_USER = stringPreferencesKey("last_username")
+    private val KEY_REFRESH_SEC = intPreferencesKey("refresh_interval_sec")
+    private val KEY_ALWAYS_KEEP_ALIVE = booleanPreferencesKey("always_keep_alive")
+    private val KEY_KEEP_ALIVE_WAKELOCK = booleanPreferencesKey("keep_alive_wakelock")
+    private val KEY_SFTP_HIDDEN = booleanPreferencesKey("sftp_show_hidden")
+    private val KEY_SFTP_SORT = stringPreferencesKey("sftp_sort_by")
 
     private val GATEWAYS = stringSetPreferencesKey("gateways")
     private val FAVORITES = stringSetPreferencesKey("favorites")
@@ -104,6 +115,11 @@ object AppPreferencesCodec {
         recent = p[RECENT].orEmpty().lines().filter { it.isNotBlank() },
         rememberDevice = p[REMEMBER] ?: true,
         lastUsername = p[KEY_LAST_USER]?.ifBlank { "admin" } ?: "admin",
+        refreshIntervalSec = (p[KEY_REFRESH_SEC] ?: 3).coerceIn(1, 10),
+        alwaysKeepAlive = p[KEY_ALWAYS_KEEP_ALIVE] ?: false,
+        keepAliveWakeLock = p[KEY_KEEP_ALIVE_WAKELOCK] ?: false,
+        sftpShowHidden = p[KEY_SFTP_HIDDEN] ?: true,
+        sftpSortBy = p[KEY_SFTP_SORT]?.takeIf { it in setOf("name", "size", "time") } ?: "name",
     )
 
     fun write(p: MutablePreferences, s: AppSettings) {
@@ -122,5 +138,10 @@ object AppPreferencesCodec {
         p[RECENT] = s.recent.joinToString("\n")
         p[REMEMBER] = s.rememberDevice
         p[KEY_LAST_USER] = s.lastUsername
+        p[KEY_REFRESH_SEC] = s.refreshIntervalSec.coerceIn(1, 10)
+        p[KEY_ALWAYS_KEEP_ALIVE] = s.alwaysKeepAlive
+        p[KEY_KEEP_ALIVE_WAKELOCK] = s.keepAliveWakeLock
+        p[KEY_SFTP_HIDDEN] = s.sftpShowHidden
+        p[KEY_SFTP_SORT] = s.sftpSortBy
     }
 }

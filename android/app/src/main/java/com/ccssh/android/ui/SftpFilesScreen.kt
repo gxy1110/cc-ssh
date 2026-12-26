@@ -1,5 +1,7 @@
 package com.ccssh.android.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.BitmapFactory
 import android.provider.OpenableColumns
 import android.widget.Toast
@@ -14,6 +16,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,8 +29,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -35,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.ccssh.android.R
 import com.ccssh.android.core.CoreClient
 import com.ccssh.android.core.HostDto
 import com.ccssh.android.core.SftpEntryDto
@@ -42,6 +48,7 @@ import com.ccssh.android.data.AppSettings
 import dev.daji.designkit.ui.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -79,6 +86,7 @@ fun SftpFilesScreen(
     listState: LazyListState = rememberLazyListState(),
     chromeState: DkChromeState?,
     onSelectHost: (String?) -> Unit,
+    onChangeSettings: ((AppSettings) -> AppSettings) -> Unit,
     onGoHosts: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
@@ -91,6 +99,11 @@ fun SftpFilesScreen(
     var entries by remember(selectedHostId) { mutableStateOf<List<SftpEntryDto>>(emptyList()) }
     var loading by remember(selectedHostId) { mutableStateOf(false) }
     var error by remember(selectedHostId) { mutableStateOf<String?>(null) }
+    var searchQuery by remember(selectedHostId) { mutableStateOf("") }
+    var showSearch by remember(selectedHostId) { mutableStateOf(false) }
+
+    // Cancel stale directory requests on rapid taps (fixes directory-switch race bug)
+    var activeLoadJob by remember(selectedHostId) { mutableStateOf<Job?>(null) }
 
     // Multi-select is OFF by default; activated only on long-press or explicit toggle.
     var selectMode by remember(selectedHostId) { mutableStateOf(false) }
@@ -143,7 +156,8 @@ fun SftpFilesScreen(
     }
 
     fun loadDir(targetHostId: String, dirPath: String) {
-        scope.launch {
+        activeLoadJob?.cancel()
+        val job = scope.launch {
             loading = true
             error = null
             try {
@@ -159,6 +173,7 @@ fun SftpFilesScreen(
                 loading = false
             }
         }
+        activeLoadJob = job
     }
 
     val uploadLauncher = rememberLauncherForActivityResult(
@@ -199,14 +214,20 @@ fun SftpFilesScreen(
         loadDir(h.id, "")
     }
 
-    // Back gesture exits multi-select or goes up one directory inside SFTP (only while Files tab is active)
-    BackHandler(enabled = isActiveTab && host != null && (selectMode || (curPath.isNotBlank() && curPath != "/"))) {
-        if (selectMode) {
-            selectMode = false
-            selectedPaths = emptySet()
-        } else if (host != null && curPath.isNotBlank() && curPath != "/") {
-            val parent = curPath.trimEnd('/').substringBeforeLast('/', "").ifBlank { "/" }
-            loadDir(host.id, parent)
+    BackHandler(enabled = isActiveTab && host != null && (selectMode || showSearch || (curPath.isNotBlank() && curPath != "/"))) {
+        when {
+            selectMode -> {
+                selectMode = false
+                selectedPaths = emptySet()
+            }
+            showSearch -> {
+                showSearch = false
+                searchQuery = ""
+            }
+            host != null && curPath.isNotBlank() && curPath != "/" -> {
+                val parent = curPath.trimEnd('/').substringBeforeLast('/', "").ifBlank { "/" }
+                loadDir(host.id, parent)
+            }
         }
     }
 
@@ -220,13 +241,27 @@ fun SftpFilesScreen(
     }
 
     val orderedHosts = remember(hosts, settings.favorites, settings.recent) {
-        hosts.sortedWith(
-            compareBy<HostDto> { settings.hostKey(it.id) !in settings.favorites }
-                .thenBy { settings.recent.indexOf(settings.hostKey(it.id)).let { pos -> if (pos < 0) Int.MAX_VALUE else pos } },
-        )
+        sortHostsForDisplay(hosts, settings)
     }
 
-    // If no host is selected, render a native DesignKit server picker directly in Files tab.
+    val displayedEntries = remember(entries, settings.sftpShowHidden, settings.sftpSortBy, searchQuery) {
+        val q = searchQuery.trim().lowercase(Locale.US)
+        entries
+            .asSequence()
+            .filter { settings.sftpShowHidden || !it.name.startsWith(".") }
+            .filter { q.isEmpty() || it.name.lowercase(Locale.US).contains(q) }
+            .sortedWith(
+                compareByDescending<SftpEntryDto> { it.isDir }.let { base ->
+                    when (settings.sftpSortBy) {
+                        "size" -> base.thenByDescending { it.size }.thenBy { it.name.lowercase(Locale.US) }
+                        "time" -> base.thenByDescending { it.modTime }.thenBy { it.name.lowercase(Locale.US) }
+                        else -> base.thenBy { it.name.lowercase(Locale.US) }
+                    }
+                },
+            )
+            .toList()
+    }
+
     if (host == null) {
         DkScreen(
             title = "远程文件",
@@ -275,12 +310,27 @@ fun SftpFilesScreen(
         return
     }
 
+    val sortLabel = when (settings.sftpSortBy) {
+        "size" -> "按大小"
+        "time" -> "按时间"
+        else -> "按名称"
+    }
+
     DkScreen(
         title = host.alias,
-        subtitle = curPath.ifBlank { "SFTP 远程文件" },
+        subtitle = "${curPath.ifBlank { "SFTP 远程文件" }} · ${displayedEntries.size} 项",
         listState = listState,
         chromeState = chromeState,
         actions = {
+            DkIconButton(
+                imageVector = CcSshIcons.search,
+                contentDescription = "筛选文件",
+                onClick = {
+                    showSearch = !showSearch
+                    if (!showSearch) searchQuery = ""
+                },
+                tint = if (showSearch) colors.primary else colors.onBackground,
+            )
             DkIconButton(
                 imageVector = CcSshIcons.hosts,
                 contentDescription = "切换服务器",
@@ -303,185 +353,249 @@ fun SftpFilesScreen(
                 tint = colors.onBackground,
             )
         },
-    ) {
-        // Path breadcrumbs + quick toolbar card
-        DkCard(contentPadding = PaddingValues(DkSpacing.md)) {
-            val segments = remember(curPath) {
-                val clean = curPath.trimEnd('/')
-                if (clean.isEmpty() || clean == "/") listOf("/" to "/")
-                else {
-                    val parts = clean.split('/').filter { it.isNotEmpty() }
-                    buildList {
-                        add("/" to "/")
-                        var acc = ""
-                        parts.forEach { seg ->
-                            acc += "/$seg"
-                            add(seg to acc)
+        lazyContent = {
+            item(key = "toolbar") {
+                DkCard(contentPadding = PaddingValues(DkSpacing.md)) {
+                    val segments = remember(curPath) {
+                        val clean = curPath.trimEnd('/')
+                        if (clean.isEmpty() || clean == "/") listOf("/" to "/")
+                        else {
+                            val parts = clean.split('/').filter { it.isNotEmpty() }
+                            buildList {
+                                add("/" to "/")
+                                var acc = ""
+                                parts.forEach { seg ->
+                                    acc += "/$seg"
+                                    add(seg to acc)
+                                }
+                            }
                         }
                     }
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                segments.forEachIndexed { idx, (label, path) ->
-                    val isLast = idx == segments.lastIndex
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(DkRadius.sm))
-                            .background(if (isLast) colors.primaryContainer else colors.surfaceContainerHigh)
-                            .clickable { loadDir(host.id, path) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        DkText(
-                            text = label,
-                            style = DkTextStyle.Caption,
-                            color = if (isLast) colors.onPrimaryContainer else colors.onSurface,
-                            maxLines = 1,
-                        )
-                    }
-                    if (!isLast) {
-                        DkText("/", style = DkTextStyle.Caption, color = colors.onSurfaceVariant)
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(DkSpacing.sm))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(DkSpacing.sm),
-            ) {
-                SftpToolChip(
-                    label = "上级",
-                    icon = CcSshIcons.arrowUp,
-                    enabled = curPath.isNotBlank() && curPath != "/",
-                    onClick = {
-                        val parent = curPath.trimEnd('/').substringBeforeLast('/', "").ifBlank { "/" }
-                        loadDir(host.id, parent)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-                SftpToolChip(
-                    label = "新建目录",
-                    icon = CcSshIcons.folderAdd,
-                    onClick = { mkdirName = ""; showMkdirDialog = true },
-                    modifier = Modifier.weight(1f),
-                )
-                SftpToolChip(
-                    label = "上传",
-                    icon = CcSshIcons.upload,
-                    highlighted = true,
-                    onClick = {
-                        try {
-                            uploadLauncher.launch(arrayOf("*/*"))
-                        } catch (_: android.content.ActivityNotFoundException) {
-                            onMessage("找不到系统文件选择器")
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        // Bulk Action Bar (ONLY visible in multi-select mode)
-        if (selectMode) {
-            Spacer(Modifier.height(DkSpacing.sm))
-            DkCard(containerColor = colors.secondaryContainer, contentPadding = PaddingValues(DkSpacing.md)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    DkText(
-                        text = "已选 ${selectedPaths.size} 项",
-                        style = DkTextStyle.Subtitle,
-                        color = colors.onSecondaryContainer,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        DkButton(
-                            text = if (selectedPaths.size == entries.size && entries.isNotEmpty()) "取消全选" else "全选",
-                            variant = DkButtonVariant.Text,
-                            onClick = {
-                                selectedPaths = if (selectedPaths.size == entries.size) emptySet()
-                                else entries.map { it.path }.toSet()
-                            },
-                        )
-                        DkButton(
-                            text = "完成",
-                            variant = DkButtonVariant.Text,
-                            onClick = {
-                                selectMode = false
-                                selectedPaths = emptySet()
-                            },
-                        )
-                    }
-                }
-                if (selectedPaths.isNotEmpty()) {
-                    Spacer(Modifier.height(DkSpacing.xs))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(DkSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        val pickedEntries = entries.filter { it.path in selectedPaths }
-                        DkButton(
-                            text = if (pickedEntries.size == 1 && !pickedEntries[0].isDir) "下载" else "打包ZIP",
-                            variant = DkButtonVariant.Primary,
+                        Row(
+                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            segments.forEachIndexed { idx, (label, path) ->
+                                val isLast = idx == segments.lastIndex
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(DkRadius.sm))
+                                        .background(if (isLast) colors.primaryContainer else colors.surfaceContainerHigh)
+                                        .clickable { loadDir(host.id, path) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    DkText(
+                                        text = label,
+                                        style = DkTextStyle.Caption,
+                                        color = if (isLast) colors.onPrimaryContainer else colors.onSurface,
+                                        maxLines = 1,
+                                    )
+                                }
+                                if (!isLast) {
+                                    DkText("/", style = DkTextStyle.Caption, color = colors.onSurfaceVariant)
+                                }
+                            }
+                        }
+                        if (curPath.isNotBlank()) {
+                            DkIconButton(
+                                imageVector = CcSshIcons.copy,
+                                contentDescription = "复制当前路径",
+                                tint = colors.onSurfaceVariant,
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText("sftp-path", curPath))
+                                    onMessage("已复制路径：$curPath")
+                                },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(DkSpacing.sm))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(DkSpacing.xs),
+                    ) {
+                        SftpToolChip(
+                            label = "上级",
+                            icon = CcSshIcons.arrowUp,
+                            enabled = curPath.isNotBlank() && curPath != "/",
                             onClick = {
-                                val singleFile = pickedEntries.size == 1 && !pickedEntries[0].isDir
-                                startDownload(
-                                    host.id,
-                                    pickedEntries.map { it.path },
-                                    archive = !singleFile,
-                                    suggestedName = if (singleFile) pickedEntries[0].name else "${host.alias}-files.zip",
-                                )
+                                val parent = curPath.trimEnd('/').substringBeforeLast('/', "").ifBlank { "/" }
+                                loadDir(host.id, parent)
                             },
                             modifier = Modifier.weight(1f),
                         )
-                        DkButton(
-                            text = "改权限",
-                            variant = DkButtonVariant.Tonal,
+                        SftpToolChip(
+                            label = "新建",
+                            icon = CcSshIcons.folderAdd,
+                            onClick = { mkdirName = ""; showMkdirDialog = true },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SftpToolChip(
+                            label = "上传",
+                            icon = CcSshIcons.upload,
+                            highlighted = true,
                             onClick = {
-                                chmodDraft = "0644"
-                                chmodPaths = selectedPaths.toList()
+                                try {
+                                    uploadLauncher.launch(arrayOf("*/*"))
+                                } catch (_: android.content.ActivityNotFoundException) {
+                                    onMessage("找不到系统文件选择器")
+                                }
                             },
                             modifier = Modifier.weight(1f),
                         )
-                        DkButton(
-                            text = "删除",
-                            variant = DkButtonVariant.Tonal,
-                            onClick = { deletePaths = selectedPaths.toList() },
+                    }
+
+                    Spacer(Modifier.height(DkSpacing.xs))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(DkSpacing.xs),
+                    ) {
+                        SftpToolChip(
+                            label = sortLabel,
+                            icon = CcSshIcons.sort,
+                            onClick = {
+                                val next = when (settings.sftpSortBy) {
+                                    "name" -> "size"
+                                    "size" -> "time"
+                                    else -> "name"
+                                }
+                                onChangeSettings { it.copy(sftpSortBy = next) }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SftpToolChip(
+                            label = if (settings.sftpShowHidden) "隐藏文件：开" else "隐藏文件：关",
+                            icon = CcSshIcons.eye,
+                            highlighted = !settings.sftpShowHidden,
+                            onClick = {
+                                onChangeSettings { it.copy(sftpShowHidden = !it.sftpShowHidden) }
+                            },
                             modifier = Modifier.weight(1f),
                         )
                     }
                 }
             }
-        }
 
-        if (!error.isNullOrBlank()) {
-            Spacer(Modifier.height(DkSpacing.sm))
-            DkWarningCard(message = error.orEmpty())
-        }
-
-        Spacer(Modifier.height(DkSpacing.md))
-
-        if (loading && entries.isEmpty()) {
-            DkCard { DkLoadingIndicator(label = "正在读取远程目录…") }
-        } else if (entries.isEmpty()) {
-            DkCard {
-                DkEmptyState(
-                    title = "空目录",
-                    description = "此目录暂无文件，可点击上方按钮上传文件或新建文件夹。",
-                    icon = CcSshIcons.files,
-                )
+            if (showSearch) {
+                item(key = "search") {
+                    Spacer(Modifier.height(DkSpacing.sm))
+                    DkSearchBar(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = "筛选当前目录文件名…",
+                        clearContentDescription = stringResource(R.string.clear),
+                    )
+                }
             }
-        } else {
-            Column {
-                entries.forEachIndexed { idx, entry ->
+
+            if (selectMode) {
+                item(key = "bulk") {
+                    Spacer(Modifier.height(DkSpacing.sm))
+                    DkCard(containerColor = colors.secondaryContainer, contentPadding = PaddingValues(DkSpacing.md)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            DkText(
+                                text = "已选 ${selectedPaths.size} 项",
+                                style = DkTextStyle.Subtitle,
+                                color = colors.onSecondaryContainer,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                DkButton(
+                                    text = if (selectedPaths.size == displayedEntries.size && displayedEntries.isNotEmpty()) "取消全选" else "全选",
+                                    variant = DkButtonVariant.Text,
+                                    onClick = {
+                                        selectedPaths = if (selectedPaths.size == displayedEntries.size) emptySet()
+                                        else displayedEntries.map { it.path }.toSet()
+                                    },
+                                )
+                                DkButton(
+                                    text = "完成",
+                                    variant = DkButtonVariant.Text,
+                                    onClick = {
+                                        selectMode = false
+                                        selectedPaths = emptySet()
+                                    },
+                                )
+                            }
+                        }
+                        if (selectedPaths.isNotEmpty()) {
+                            Spacer(Modifier.height(DkSpacing.xs))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(DkSpacing.sm),
+                            ) {
+                                val pickedEntries = displayedEntries.filter { it.path in selectedPaths }
+                                DkButton(
+                                    text = if (pickedEntries.size == 1 && !pickedEntries[0].isDir) "下载" else "打包ZIP",
+                                    variant = DkButtonVariant.Primary,
+                                    onClick = {
+                                        val singleFile = pickedEntries.size == 1 && !pickedEntries[0].isDir
+                                        startDownload(
+                                            host.id,
+                                            pickedEntries.map { it.path },
+                                            archive = !singleFile,
+                                            suggestedName = if (singleFile) pickedEntries[0].name else "${host.alias}-files.zip",
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                DkButton(
+                                    text = "改权限",
+                                    variant = DkButtonVariant.Tonal,
+                                    onClick = {
+                                        chmodDraft = "0644"
+                                        chmodPaths = selectedPaths.toList()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                DkButton(
+                                    text = "删除",
+                                    variant = DkButtonVariant.Tonal,
+                                    onClick = { deletePaths = selectedPaths.toList() },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!error.isNullOrBlank()) {
+                item(key = "error") {
+                    Spacer(Modifier.height(DkSpacing.sm))
+                    DkWarningCard(message = error.orEmpty())
+                }
+            }
+
+            item(key = "gap") { Spacer(Modifier.height(DkSpacing.md)) }
+
+            if (loading && displayedEntries.isEmpty()) {
+                item(key = "loading") { DkCard { DkLoadingIndicator(label = "正在读取远程目录…") } }
+            } else if (displayedEntries.isEmpty()) {
+                item(key = "empty") {
+                    DkCard {
+                        DkEmptyState(
+                            title = if (searchQuery.isNotBlank()) "未找到匹配项" else "空目录",
+                            description = if (searchQuery.isNotBlank()) "可清空筛选关键词或开启隐藏文件显示。" else "此目录暂无文件，可点击上方按钮上传文件或新建文件夹。",
+                            icon = CcSshIcons.files,
+                        )
+                    }
+                }
+            } else {
+                itemsIndexed(displayedEntries, key = { _, e -> e.path }) { idx, entry ->
                     val checked = entry.path in selectedPaths
-                    DkGroupItem(index = idx, count = entries.size) {
+                    DkGroupItem(index = idx, count = displayedEntries.size) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -554,10 +668,9 @@ fun SftpFilesScreen(
                     }
                 }
             }
-        }
-    }
+        },
+    )
 
-    // Host Picker Sheet
     DkBottomSheet(
         visible = showHostPicker,
         onDismiss = { showHostPicker = false },
@@ -580,7 +693,6 @@ fun SftpFilesScreen(
         }
     }
 
-    // Entry Actions Sheet
     DkBottomSheet(
         visible = actionEntry != null,
         onDismiss = { actionEntry = null },
@@ -609,6 +721,12 @@ fun SftpFilesScreen(
                     actionEntry = null; startDownload(host.id, listOf(target.path), false, target.name)
                 })
             }
+            DkRow(title = "复制完整路径", leadingIcon = CcSshIcons.copy, onClick = {
+                actionEntry = null
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("sftp-path", target.path))
+                onMessage("已复制 ${target.path}")
+            })
             DkRow(title = "重命名", leadingIcon = CcSshIcons.edit, onClick = {
                 actionEntry = null; renameDraft = target.name; renameTarget = target
             })
@@ -621,7 +739,6 @@ fun SftpFilesScreen(
         }
     }
 
-    // Mkdir Sheet
     DkBottomSheet(
         visible = showMkdirDialog,
         onDismiss = { showMkdirDialog = false },
@@ -647,7 +764,6 @@ fun SftpFilesScreen(
         }
     }
 
-    // Rename Sheet
     DkBottomSheet(
         visible = renameTarget != null,
         onDismiss = { renameTarget = null },
@@ -674,7 +790,6 @@ fun SftpFilesScreen(
         }
     }
 
-    // Chmod Sheet
     DkBottomSheet(
         visible = chmodPaths != null,
         onDismiss = { chmodPaths = null },
@@ -702,7 +817,6 @@ fun SftpFilesScreen(
         }
     }
 
-    // Delete Confirmation Dialog
     DkDialog(
         visible = deletePaths != null,
         title = "确认删除",
@@ -723,7 +837,6 @@ fun SftpFilesScreen(
         onDismiss = { deletePaths = null },
     )
 
-    // Binary Download Confirmation
     DkDialog(
         visible = downloadConfirmEntry != null,
         title = "下载文件",
@@ -738,7 +851,6 @@ fun SftpFilesScreen(
         onDismiss = { downloadConfirmEntry = null },
     )
 
-    // Native Text Editor Full-Screen Dialog
     editorPath?.let { path ->
         NativeTextEditorDialog(
             client = client,
@@ -749,7 +861,6 @@ fun SftpFilesScreen(
         )
     }
 
-    // Native Image Preview Dialog
     previewImagePath?.let { path ->
         NativeImagePreviewDialog(
             client = client,
@@ -764,7 +875,7 @@ fun SftpFilesScreen(
 @Composable
 private fun SftpToolChip(
     label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     highlighted: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
@@ -786,12 +897,12 @@ private fun SftpToolChip(
             .clip(RoundedCornerShape(DkRadius.sm))
             .background(bg)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 9.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        DkIcon(imageVector = icon, modifier = Modifier.size(16.dp), tint = fg)
-        DkText(text = label, style = DkTextStyle.Caption, color = fg, maxLines = 1)
+        DkIcon(imageVector = icon, modifier = Modifier.size(15.dp), tint = fg)
+        DkText(text = label, style = DkTextStyle.Caption, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

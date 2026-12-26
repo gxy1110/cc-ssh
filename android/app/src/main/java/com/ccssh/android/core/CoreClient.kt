@@ -2,9 +2,13 @@ package com.ccssh.android.core
 
 import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -12,6 +16,9 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -74,6 +81,22 @@ data class SessionDto(
     val ownerName: String,
     val takenOverBy: String,
     val closed: Boolean,
+)
+
+data class SnippetDto(
+    val id: String,
+    val name: String,
+    val group: String,
+    val command: String,
+    val description: String,
+)
+
+data class ExecResultDto(
+    val stdout: String,
+    val stderr: String,
+    val exitCode: Int,
+    val truncated: Boolean,
+    val durationMs: Long,
 )
 
 data class TokenDto(
@@ -146,6 +169,7 @@ data class ServerMetricsDto(
     val netInterfaces: List<NetMetricDto>,
     val topProcesses: List<ProcessMetricDto>,
     val collectedAt: Long,
+    val latencyMs: Long = 0,
 )
 
 data class SftpEntryDto(
@@ -181,34 +205,53 @@ class CoreClient(
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     @Volatile private var session: Cookie? = Cookie.parse(origin, startupCookie)
 
+    private val cookieJar = object : CookieJar {
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            val c = cookies.firstOrNull { it.name == "cc_ssh_session" } ?: return
+            session = c.takeIf { it.value.isNotEmpty() && it.matches(origin) }
+            if (remoteSession != null) {
+                try {
+                    if (session == null) remoteSession.deleteKey()
+                    else remoteSession.writeKey(c.toString().toByteArray())
+                } catch (_: Exception) { remoteSession.deleteKey() }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> =
+            listOfNotNull(session?.takeIf { it.matches(url) && it.expiresAt > System.currentTimeMillis() })
+    }
+
+    private val dispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 24
+    }
+
     // No password is persisted. A remote cookie is bound to the exact configured origin.
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .dispatcher(dispatcher)
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .followRedirects(false)
-        .cookieJar(object : CookieJar {
-            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                val c = cookies.firstOrNull { it.name == "cc_ssh_session" } ?: return
-                session = c.takeIf { it.value.isNotEmpty() && it.matches(origin) }
-                if (remoteSession != null) {
-                    try {
-                        if (session == null) remoteSession.deleteKey()
-                        else remoteSession.writeKey(c.toString().toByteArray())
-                    } catch (_: Exception) { remoteSession.deleteKey() }
-                }
-            }
+        .cookieJar(cookieJar)
+        .build()
 
-            override fun loadForRequest(url: HttpUrl): List<Cookie> =
-                listOfNotNull(session?.takeIf { it.matches(url) && it.expiresAt > System.currentTimeMillis() })
-        }).build()
+    // Dedicated client with shorter timeouts so slow/offline telemetry probes fail fast.
+    private val probeClient = client.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .build()
 
     suspend fun syncWebSession() = withContext(Dispatchers.Main) {
         val cookie = session ?: error("该会话已过期，请重新解锁")
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         val ok = suspendCoroutine<Boolean> { result ->
-            cm.setCookie(baseUrl, "cc_ssh_session=" + cookie.value + "; Path=/; HttpOnly; SameSite=Lax" +
-                (if (origin.isHttps) "; Secure" else "")) { accepted -> result.resume(accepted) }
+            cm.setCookie(
+                baseUrl,
+                "cc_ssh_session=" + cookie.value + "; Path=/; HttpOnly; SameSite=Lax" +
+                    (if (origin.isHttps) "; Secure" else ""),
+            ) { accepted -> result.resume(accepted) }
         }
         check(ok) { "终端会话同步失败" }
     }
@@ -241,23 +284,42 @@ class CoreClient(
         return "在线 · " + data.optLong("latency_ms") + " ms"
     }
 
-    private suspend fun callJson(method: String, path: String, body: JSONObject? = null): JSONObject =
-        withContext(Dispatchers.IO) {
-            val reqBuilder = Request.Builder().url("$baseUrl$path")
-            when (method) {
-                "GET" -> reqBuilder.get()
-                "DELETE" -> reqBuilder.delete()
-                else -> reqBuilder.method(method, (body?.toString() ?: "{}").toRequestBody(jsonType))
-            }
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
-                    throw IOException(msg?.ifBlank { null } ?: "HTTP ${resp.code}")
-                }
-                if (raw.isBlank()) JSONObject() else JSONObject(raw)
-            }
+    suspend fun execHost(hostId: String, command: String, cwd: String = "", timeoutSec: Int = 30): ExecResultDto {
+        val body = JSONObject()
+            .put("command", command)
+            .put("cwd", cwd)
+            .put("timeout_sec", timeoutSec)
+        val o = callJson("POST", "/api/hosts/$hostId/exec", body)
+        return ExecResultDto(
+            stdout = o.optString("stdout"),
+            stderr = o.optString("stderr"),
+            exitCode = o.optInt("exit_code", 0),
+            truncated = o.optBoolean("truncated"),
+            durationMs = o.optLong("duration_ms"),
+        )
+    }
+
+    private suspend fun callJson(
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        httpClient: OkHttpClient = client,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val reqBuilder = Request.Builder().url("$baseUrl$path")
+        when (method) {
+            "GET" -> reqBuilder.get()
+            "DELETE" -> reqBuilder.delete()
+            else -> reqBuilder.method(method, (body?.toString() ?: "{}").toRequestBody(jsonType))
         }
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val msg = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                throw IOException(msg?.ifBlank { null } ?: "HTTP ${resp.code}")
+            }
+            if (raw.isBlank()) JSONObject() else JSONObject(raw)
+        }
+    }
 
     private suspend fun callUrlJson(method: String, url: HttpUrl, body: JSONObject? = null): JSONObject =
         withContext(Dispatchers.IO) {
@@ -439,10 +501,90 @@ class CoreClient(
         callJson("DELETE", "/api/hosts/$id")
     }
 
-    // --- Monitor Telemetry ---
+    // --- Snippets ---
+
+    suspend fun listSnippets(): List<SnippetDto> {
+        val arr = callJson("GET", "/api/snippets").optJSONArray("snippets") ?: JSONArray()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    SnippetDto(
+                        id = o.optString("id"),
+                        name = o.optString("name"),
+                        group = o.optString("group", "Default"),
+                        command = o.optString("command"),
+                        description = o.optString("description"),
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun saveSnippet(id: String?, name: String, group: String, command: String, description: String) {
+        val body = JSONObject()
+            .put("name", name)
+            .put("group", group.ifBlank { "Default" })
+            .put("command", command)
+            .put("description", description)
+        if (id.isNullOrBlank()) {
+            callJson("POST", "/api/snippets", body)
+        } else {
+            callJson("PUT", "/api/snippets/$id", body)
+        }
+    }
+
+    suspend fun deleteSnippet(id: String) {
+        callJson("DELETE", "/api/snippets/$id")
+    }
+
+    // --- Monitor Telemetry (Fast Probe + WebSocket Stream) ---
 
     suspend fun monitorSnapshot(hostId: String): ServerMetricsDto {
-        val o = callJson("GET", "/api/monitor/$hostId")
+        val start = System.currentTimeMillis()
+        val o = callJson("GET", "/api/monitor/$hostId", httpClient = probeClient)
+        val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+        return parseMetrics(o, elapsed)
+    }
+
+    fun monitorStream(hostId: String, intervalMs: Int = 1500): Flow<Result<ServerMetricsDto>> = callbackFlow {
+        val wsScheme = if (origin.isHttps) "wss" else "ws"
+        val wsHttpUrl = origin.newBuilder()
+            .addPathSegment("api").addPathSegment("ws").addPathSegment("monitor").addPathSegment(hostId)
+            .addQueryParameter("interval_ms", intervalMs.coerceIn(1000, 10000).toString())
+            .build()
+        val urlStr = wsHttpUrl.toString().replaceFirst(Regex("^https?"), wsScheme)
+        val req = Request.Builder().url(urlStr).build()
+        var lastTick = System.currentTimeMillis()
+        val ws = client.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val now = System.currentTimeMillis()
+                    runCatching {
+                        val o = JSONObject(text)
+                        val err = o.optString("error")
+                        if (err.isNotBlank()) error(err)
+                        val lag = (now - lastTick).coerceAtMost(9999L)
+                        lastTick = now
+                        parseMetrics(o, if (lag in 1..900) lag else 0L)
+                    }.also { res -> trySend(res) }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    trySend(Result.failure(t))
+                    close()
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    close()
+                }
+            },
+        )
+        awaitClose { ws.close(1000, "screen closed") }
+    }
+
+    private fun parseMetrics(o: JSONObject, latencyMs: Long): ServerMetricsDto {
         val disks = buildList {
             val arr = o.optJSONArray("disks") ?: JSONArray()
             for (i in 0 until arr.length()) {
@@ -511,6 +653,7 @@ class CoreClient(
             netInterfaces = nets,
             topProcesses = procs,
             collectedAt = o.optLong("collected_at"),
+            latencyMs = latencyMs,
         )
     }
 

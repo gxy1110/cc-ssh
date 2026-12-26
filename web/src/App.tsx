@@ -364,6 +364,9 @@ export default function App() {
           view?: 'files' | 'terminal';
           session?: string;
           host?: string;
+          closeSessionId?: string;
+          closeAllSessions?: boolean;
+          sendText?: string;
           dark: boolean;
           material?: boolean;
           palette?: AndroidPalette;
@@ -392,6 +395,22 @@ export default function App() {
         root.setProperty('--dk-error', cmd.palette.error);
       }
       setDark(cmd.dark);
+      if (cmd.closeAllSessions) {
+        setOpenTabs([]);
+        setActiveTabId(null);
+        queueMicrotask(() => emitEmbeddedSignal('empty'));
+        return;
+      }
+      if (cmd.closeSessionId) {
+        const closedId = cmd.closeSessionId;
+        setOpenTabs((prev) => {
+          const remaining = prev.filter((t) => t.id !== closedId);
+          setActiveTabId((cur) => (cur === closedId ? (remaining[remaining.length - 1]?.id ?? null) : cur));
+          if (remaining.length === 0) queueMicrotask(() => emitEmbeddedSignal('empty'));
+          return remaining;
+        });
+        return;
+      }
       if (!cmd.view) return;
       const seq = ++generation;
       setFocus(false);
@@ -403,8 +422,26 @@ export default function App() {
           const { sessions } = await api.listSessions();
           if (seq !== generation) return;
           const target = sessions.find((t) => t.id === cmd.session && !t.closed);
-          if (target) openWatchSession(target);
-          else showToast('会话已经结束');
+          if (target) {
+            openWatchSession(target);
+            if (cmd.sendText) {
+              const payload = cmd.sendText;
+              const targetId = target.id;
+              let attempts = 0;
+              const trySend = () => {
+                if (seq !== generation) return;
+                const bus = busMapRef.current.get(targetId);
+                if (bus?.send(payload)) {
+                  requestAnimationFrame(() => bus.focus());
+                  return;
+                }
+                if (++attempts < 25) {
+                  window.setTimeout(trySend, 160);
+                }
+              };
+              window.setTimeout(trySend, 180);
+            }
+          } else showToast('会话已经结束');
         } catch {
           showToast('无法打开会话，请重试');
         }

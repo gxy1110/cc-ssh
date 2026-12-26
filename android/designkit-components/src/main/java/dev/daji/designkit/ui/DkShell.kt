@@ -1,6 +1,7 @@
 package dev.daji.designkit.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -204,9 +205,13 @@ fun DkScreen(
                         maxLines = 1,
                     )
                     if (actions != null) {
-                        Box(Modifier.graphicsLayer {
-                            translationY = if (compact) 0f else range * (1f - progress())
-                        }) { actions() }
+                        Row(
+                            modifier = Modifier.graphicsLayer {
+                                translationY = if (compact) 0f else range * (1f - progress())
+                            },
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) { actions() }
                     }
                 }
             }

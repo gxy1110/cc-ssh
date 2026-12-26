@@ -28,7 +28,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-data class WorkspaceRequest(val view: String, val session: String?, val sequence: Int, val host: String? = null)
+data class WorkspaceRequest(
+    val view: String,
+    val session: String?,
+    val sequence: Int,
+    val host: String? = null,
+    val closeSessionId: String? = null,
+    val closeAllSessions: Boolean = false,
+    val sendText: String? = null,
+)
 
 private data class Download(val host: String, val paths: List<String>, val archive: Boolean)
 
@@ -67,7 +75,16 @@ private class WorkspaceView(context: Context, val origin: Uri) : WebView(context
             .put("material", material)
             .put("palette", palette)
         if (lastRequest != request) {
-            command.put("view", request.view).put("session", request.session).put("host", request.host)
+            if (request.closeAllSessions) {
+                command.put("closeAllSessions", true)
+            } else if (!request.closeSessionId.isNullOrBlank()) {
+                command.put("closeSessionId", request.closeSessionId)
+            } else {
+                command.put("view", request.view).put("session", request.session).put("host", request.host)
+                if (!request.sendText.isNullOrEmpty()) {
+                    command.put("sendText", request.sendText)
+                }
+            }
         }
         lastRequest = request
         lastDark = dark
@@ -101,8 +118,6 @@ private class AndroidClipboardBridge(private val context: Context) {
     }
 }
 
-// Only one WebView per authenticated workspace. xterm owns the input shortcuts
-// so that hidden tabs can never receive a shortcut intended for the visible one.
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun TerminalWorkspacePane(
@@ -232,8 +247,6 @@ fun TerminalWorkspacePane(
                             }
                         }
                         webViewClient = object : WebViewClient() {
-                            // Keep the gateway origin for authenticated API and WebSocket traffic.
-                            // Only the packaged index and hashed assets are served from the APK.
                             override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {
                                 val uri = req.url
                                 if (req.method != "GET" || !sameOrigin(uri)) return null

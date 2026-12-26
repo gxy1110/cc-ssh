@@ -98,3 +98,20 @@ cpu  1060 0 560 8680 0 0 0 0
 		t.Fatalf("expected GNU ps parsed, got %+v", m2.TopProcesses)
 	}
 }
+
+func TestFirstProbeComputesInlineNetDelta(t *testing.T) {
+	raw := `
+===UPTIME===
+100.00 200.00
+===NET1===
+eth0: 10000 10 0 0 0 0 0 0 20000 10 0 0 0 0 0 0
+===NET2===
+eth0: 15000 15 0 0 0 0 0 0 22500 12 0 0 0 0 0 0
+===UPTIME2===
+100.50 201.00
+`
+	m, _ := parseProbeOutput("node1", raw, time.Now(), hostSnapshot{}, false)
+	if m.NetRxBps != 10000 || m.NetTxBps != 5000 {
+		t.Fatalf("expected inline first-probe net delta rx=10000 tx=5000, got rx=%v tx=%v", m.NetRxBps, m.NetTxBps)
+	}
+}

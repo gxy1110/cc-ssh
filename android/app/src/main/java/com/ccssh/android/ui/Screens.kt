@@ -2,13 +2,18 @@ package com.ccssh.android.ui
 
 import android.os.Build
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.ccssh.android.R
@@ -16,10 +21,12 @@ import com.ccssh.android.core.*
 import com.ccssh.android.data.AppSettings
 import com.ccssh.android.data.BrightnessMode
 import com.ccssh.android.data.CoreMode
+import com.ccssh.android.data.REFRESH_INTERVAL_OPTIONS
 import dev.daji.designkit.core.theme.DkKeyColors
 import dev.daji.designkit.core.theme.DkPaletteStyle
 import dev.daji.designkit.core.theme.DkUiMode
 import dev.daji.designkit.ui.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
@@ -236,125 +243,169 @@ private fun GatewayPicker(settings: AppSettings, update: ((AppSettings) -> AppSe
 
 @Composable
 fun HostsTabScreen(
-    client: CoreClient,
     hosts: List<HostDto>,
     sessions: List<SessionDto>,
     telemetry: Map<String, HostTelemetry>,
     currentUser: UserInfoDto?,
     settings: AppSettings,
+    keepAliveActive: Boolean,
     listState: LazyListState = rememberLazyListState(),
     chromeState: DkChromeState?,
     onRefresh: () -> Unit,
     onRetryHostTelemetry: (String) -> Unit,
+    onOpenDetail: (HostDto) -> Unit,
     onOpenTerminal: (HostDto) -> Unit,
     onOpenFiles: (HostDto) -> Unit,
+    onOpenSnippets: (HostDto) -> Unit,
+    onCreateHost: () -> Unit,
+    onEditHost: (HostDto) -> Unit,
+    onJumpTerminal: () -> Unit,
     opening: String?,
-    onResume: (String) -> Unit,
     onChangeSettings: ((AppSettings) -> AppSettings) -> Unit,
-    onMessage: (String) -> Unit,
 ) {
     val colors = dkColors()
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
-    var editingHost by remember { mutableStateOf<HostDto?>(null) }
-    var showCreateSheet by remember { mutableStateOf(false) }
-    var detailHost by remember { mutableStateOf<HostDto?>(null) }
+    var selectedGroup by remember { mutableStateOf("全部") }
+    var pulling by remember { mutableStateOf(false) }
 
-    val filtered = remember(hosts, query) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) hosts
-        else hosts.filter {
-            it.alias.lowercase().contains(q) ||
-                it.group.lowercase().contains(q) ||
-                it.address.lowercase().contains(q) ||
-                it.tags.any { t -> t.lowercase().contains(q) }
+    val availableGroups = remember(hosts, settings.favorites) {
+        buildList {
+            add("全部")
+            if (hosts.any { settings.hostKey(it.id) in settings.favorites }) add("收藏")
+            hosts.map { it.group.ifBlank { "Default" } }.distinct().sorted().forEach { add(it) }
         }
     }
-    val grouped = filtered
-        .sortedBy { settings.recent.indexOf(settings.hostKey(it.id)).let { i -> if (i < 0) Int.MAX_VALUE else i } }
-        .groupBy {
-            when (settings.hostKey(it.id)) {
-                in settings.favorites -> "收藏"
-                else -> it.group.ifBlank { "Default" }
-            }
-        }
-        .toList()
-        .sortedBy { if (it.first == "收藏") 0 else 1 }
+    LaunchedEffect(availableGroups) {
+        if (selectedGroup !in availableGroups) selectedGroup = "全部"
+    }
 
-    val onlineCount = hosts.count { telemetry[it.id] is HostTelemetry.Online }
+    val filtered = remember(hosts, query, selectedGroup, settings.favorites, settings.recent) {
+        val q = query.trim().lowercase()
+        sortHostsForDisplay(hosts, settings).filter { h ->
+            val groupMatch = when (selectedGroup) {
+                "全部" -> true
+                "收藏" -> settings.hostKey(h.id) in settings.favorites
+                else -> h.group.ifBlank { "Default" } == selectedGroup
+            }
+            val queryMatch = q.isEmpty() ||
+                h.alias.lowercase().contains(q) ||
+                h.group.lowercase().contains(q) ||
+                h.address.lowercase().contains(q) ||
+                h.tags.any { t -> t.lowercase().contains(q) }
+            groupMatch && queryMatch
+        }
+    }
+
+    val onlineMetrics = hosts.mapNotNull { (telemetry[it.id] as? HostTelemetry.Online)?.metrics }
+    val avgCpu = onlineMetrics.takeIf { it.isNotEmpty() }?.map { it.cpuPercent }?.average()
+    val avgMem = onlineMetrics.takeIf { it.isNotEmpty() }?.map { it.memPercent }?.average()
     val userTag = currentUser?.username?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
 
-    DkScreen(
-        title = "SSH 主机",
-        subtitle = (if (settings.coreMode == CoreMode.Local) "本机" else "远程网关") +
-            userTag + " · ${hosts.size} 台主机 · $onlineCount 在线",
-        listState = listState,
-        chromeState = chromeState,
-        actions = {
-            DkIconButton(
-                imageVector = CcSshIcons.refresh,
-                contentDescription = "刷新主机与状态",
-                onClick = onRefresh,
-                tint = colors.onBackground,
-            )
-            DkIconButton(
-                imageVector = CcSshIcons.add,
-                contentDescription = "新建主机",
-                onClick = { editingHost = null; showCreateSheet = true },
-                tint = colors.primary,
-            )
+    PullToRefreshBox(
+        isRefreshing = pulling,
+        onRefresh = {
+            pulling = true
+            onRefresh()
+            scope.launch {
+                delay(650)
+                pulling = false
+            }
         },
+        modifier = Modifier.fillMaxSize(),
     ) {
-        if (sessions.isNotEmpty()) {
-            DkSection(title = "继续活跃会话 (${sessions.size})") {
-                Column {
-                    sessions.forEachIndexed { idx, session ->
-                        DkGroupItem(index = idx, count = sessions.size) {
-                            DkRow(
-                                title = session.hostAlias,
-                                summary = "SSH · ${session.id.takeLast(6)}",
-                                leadingIcon = CcSshIcons.terminal,
-                                trailing = { DkStatusTag("运行中", color = colors.positive) },
-                                onClick = { onResume(session.id) },
-                            )
+        DkScreen(
+            title = "SSH 主机",
+            subtitle = (if (settings.coreMode == CoreMode.Local) "本机" else "远程网关") +
+                userTag + " · ${hosts.size} 台主机 · ${onlineMetrics.size} 在线",
+            listState = listState,
+            chromeState = chromeState,
+            actions = {
+                DkIconButton(
+                    imageVector = CcSshIcons.refresh,
+                    contentDescription = "刷新主机与状态",
+                    onClick = onRefresh,
+                    tint = colors.onBackground,
+                )
+                DkIconButton(
+                    imageVector = CcSshIcons.add,
+                    contentDescription = "新建主机",
+                    onClick = onCreateHost,
+                    tint = colors.primary,
+                )
+            },
+            lazyContent = {
+                if (hosts.isNotEmpty()) {
+                    item(key = "overview") {
+                        HostsOverviewCard(
+                            totalCount = hosts.size,
+                            onlineCount = onlineMetrics.size,
+                            avgCpu = avgCpu,
+                            avgMem = avgMem,
+                            activeSessionCount = sessions.size,
+                            refreshSec = settings.refreshIntervalSec,
+                            keepAliveActive = keepAliveActive,
+                            onJumpTerminal = onJumpTerminal,
+                        )
+                    }
+                    item(key = "search") {
+                        Spacer(Modifier.height(DkSpacing.md))
+                        DkSearchBar(
+                            value = query,
+                            onValueChange = { query = it },
+                            placeholder = "搜索主机别名、分组、标签或地址",
+                            clearContentDescription = stringResource(R.string.clear),
+                        )
+                    }
+                    if (availableGroups.size > 2) {
+                        item(key = "groups") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = DkSpacing.sm)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(DkSpacing.xs),
+                            ) {
+                                availableGroups.forEach { g ->
+                                    DkFilterChip(
+                                        text = g,
+                                        selected = selectedGroup == g,
+                                        onClick = { selectedGroup = g },
+                                        singleChoice = true,
+                                    )
+                                }
+                            }
                         }
                     }
+                    item(key = "spacer_cards") { Spacer(Modifier.height(DkSpacing.md)) }
                 }
-            }
-        }
 
-        if (hosts.isNotEmpty()) {
-            Spacer(Modifier.height(DkSpacing.sm))
-            DkSearchBar(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = "搜索主机别名、分组、标签或地址",
-                clearContentDescription = stringResource(R.string.clear),
-            )
-        }
-
-        if (grouped.isEmpty()) {
-            Spacer(Modifier.height(DkSpacing.lg))
-            DkCard {
-                DkEmptyState(
-                    title = if (query.isBlank()) "添加第一台主机" else "未找到匹配的主机",
-                    description = if (query.isBlank()) "添加服务器后会自动获取实时 CPU/内存/磁盘/网络状态，并可一键进入终端或文件管理。" else "试试主机名、分组或地址。",
-                    icon = CcSshIcons.terminal,
-                )
-                if (query.isBlank()) {
-                    DkButton(
-                        text = "添加主机",
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { editingHost = null; showCreateSheet = true },
-                    )
-                }
-            }
-        } else {
-            grouped.forEach { (groupName, items) ->
-                DkSection(title = "$groupName (${items.size})") {
-                    Column(verticalArrangement = Arrangement.spacedBy(DkSpacing.md)) {
-                        items.forEach { host ->
-                            val hostKey = settings.hostKey(host.id)
+                if (filtered.isEmpty()) {
+                    item(key = "empty") {
+                        Spacer(Modifier.height(DkSpacing.lg))
+                        DkCard {
+                            DkEmptyState(
+                                title = if (query.isBlank() && selectedGroup == "全部") "添加第一台主机" else "未找到匹配的主机",
+                                description = if (query.isBlank() && selectedGroup == "全部") {
+                                    "添加服务器后会自动高频获取 CPU/内存/磁盘/网络趋势；点击卡片进入全屏实时详情页。"
+                                } else {
+                                    "试试切换分组筛选或清空搜索关键词。"
+                                },
+                                icon = CcSshIcons.terminal,
+                            )
+                            if (query.isBlank() && selectedGroup == "全部") {
+                                DkButton(
+                                    text = "添加主机",
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = onCreateHost,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(filtered, key = { it.id }) { host ->
+                        val hostKey = settings.hostKey(host.id)
+                        Box(Modifier.padding(bottom = DkSpacing.md)) {
                             HostStatusCard(
                                 host = host,
                                 telemetry = telemetry[host.id],
@@ -368,86 +419,23 @@ fun HostsTabScreen(
                                         )
                                     }
                                 },
-                                onEdit = {
-                                    editingHost = host
-                                    showCreateSheet = true
-                                },
+                                onEdit = { onEditHost(host) },
+                                onOpenDetail = { onOpenDetail(host) },
                                 onOpenTerminal = { onOpenTerminal(host) },
                                 onOpenFiles = { onOpenFiles(host) },
-                                onOpenMonitorDetail = { detailHost = host },
+                                onOpenSnippets = { onOpenSnippets(host) },
                                 onRetryTelemetry = { onRetryHostTelemetry(host.id) },
                             )
                         }
                     }
                 }
-            }
-        }
+            },
+        )
     }
-
-    HostMonitorDetailSheet(
-        host = detailHost,
-        telemetry = detailHost?.let { telemetry[it.id] },
-        onRefresh = { detailHost?.let { onRetryHostTelemetry(it.id) } },
-        onOpenTerminal = onOpenTerminal,
-        onOpenFiles = onOpenFiles,
-        onDismiss = { detailHost = null },
-    )
-
-    HostEditorSheet(
-        visible = showCreateSheet,
-        initial = editingHost,
-        onDismiss = { showCreateSheet = false },
-        hosts = hosts,
-        onTest = { id ->
-            scope.launch {
-                onMessage(runCatching { client.testHost(id) }.getOrElse { it.message ?: "连接失败" })
-            }
-        },
-        onSave = { alias, group, tags, desc, ai, addr, port, user, authType, pwd, key, options ->
-            scope.launch {
-                try {
-                    client.saveHost(
-                        id = editingHost?.id,
-                        alias = alias,
-                        group = group,
-                        tags = tags,
-                        description = desc,
-                        aiEnabled = ai,
-                        address = addr,
-                        port = port,
-                        username = user,
-                        authType = authType,
-                        password = pwd,
-                        privateKey = key,
-                        options = options,
-                    )
-                } catch (e: Exception) {
-                    onMessage(e.message ?: "保存失败")
-                    return@launch
-                }
-                showCreateSheet = false
-                onRefresh()
-            }
-        },
-        onDelete = editingHost?.let { target ->
-            {
-                scope.launch {
-                    try {
-                        client.deleteHost(target.id)
-                    } catch (e: Exception) {
-                        onMessage(e.message ?: "删除失败")
-                        return@launch
-                    }
-                    showCreateSheet = false
-                    onRefresh()
-                }
-            }
-        },
-    )
 }
 
 @Composable
-private fun HostEditorSheet(
+fun HostEditorSheet(
     visible: Boolean,
     initial: HostDto?,
     onDismiss: () -> Unit,
@@ -968,9 +956,12 @@ fun SettingsTabScreen(
     client: CoreClient,
     settings: AppSettings,
     status: AuthStatusDto?,
+    keepAliveActive: Boolean,
+    permissionRefreshSignal: Int,
     listState: LazyListState = rememberLazyListState(),
     chromeState: DkChromeState?,
     onChangeSettings: ((AppSettings) -> AppSettings) -> Unit,
+    onRequestNotificationPermission: () -> Unit,
     onToggleAutoUnlock: (Boolean) -> Unit,
     onExportBackup: (password: String) -> Unit,
     onImportBackup: (password: String) -> Unit,
@@ -978,13 +969,20 @@ fun SettingsTabScreen(
     onLockVault: () -> Unit,
     onOpenMcp: () -> Unit,
     onOpenUsers: () -> Unit,
+    onOpenSnippets: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val colors = dkColors()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isAdmin = status?.user?.isAdmin != false
     val wallpaperSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val glassSupported = isRuntimeShaderSupported()
+    val supportsPromoted = KeepAliveHelper.supportsPromotedNotifications()
+
+    val hasNotifPerm = remember(permissionRefreshSignal) { KeepAliveHelper.hasNotificationPermission(context) }
+    val ignoringBattery = remember(permissionRefreshSignal) { KeepAliveHelper.isIgnoringBatteryOptimizations(context) }
+    val canPromoted = remember(permissionRefreshSignal) { KeepAliveHelper.canPostPromotedNotifications(context) }
 
     var showExportDialog by remember { mutableStateOf(false) }
     var showImportDialog by remember { mutableStateOf(false) }
@@ -1009,7 +1007,7 @@ fun SettingsTabScreen(
 
     DkScreen(
         title = "设置",
-        subtitle = "外观配色、多用户隔离与加密备份",
+        subtitle = "后台保活、实时刷新、外观配色与多用户隔离",
         listState = listState,
         chromeState = chromeState,
     ) {
@@ -1053,6 +1051,106 @@ fun SettingsTabScreen(
                             onClick = onLogout,
                         )
                     }
+                }
+            }
+        }
+
+        // Background Keep-Alive, Fluid Cloud & Monitor Refresh Rate
+        DkSection(title = "后台保活与监控刷新") {
+            DkCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    DkText(text = "主机卡片独立刷新频率", style = DkTextStyle.Caption, color = colors.onSurfaceVariant)
+                    DkStatusTag(
+                        text = if (keepAliveActive) "保活服务运行中" else "按需待机",
+                        color = if (keepAliveActive) colors.positive else colors.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(DkSpacing.xs))
+                DkSegmented(
+                    options = REFRESH_INTERVAL_OPTIONS,
+                    selected = settings.refreshIntervalSec,
+                    onSelect = { sec -> onChangeSettings { it.copy(refreshIntervalSec = sec) } },
+                    label = { "${it}s" },
+                )
+                Spacer(Modifier.height(DkSpacing.sm))
+                DkSwitchRow(
+                    title = "常驻后台保活服务",
+                    summary = "关闭时：有活跃 SSH 会话或开启局域网 MCP 自动拉起前台服务；开启后：无会话也持续保活",
+                    checked = settings.alwaysKeepAlive,
+                    onCheckedChange = { v ->
+                        onChangeSettings { it.copy(alwaysKeepAlive = v) }
+                        if (v && !hasNotifPerm) onRequestNotificationPermission()
+                    },
+                )
+                DkSwitchRow(
+                    title = "防锁屏断网 (WakeLock + Wi-Fi 锁)",
+                    summary = "保活期间阻止 CPU 深度休眠和 Wi-Fi 节能断开，适合长时间跑终端任务",
+                    checked = settings.keepAliveWakeLock,
+                    onCheckedChange = { v -> onChangeSettings { it.copy(keepAliveWakeLock = v) } },
+                )
+            }
+
+            val permRows = if (supportsPromoted) 4 else 3
+            var pIdx = 0
+            Column {
+                DkGroupItem(index = pIdx++, count = permRows) {
+                    DkRow(
+                        title = "前台通知权限",
+                        summary = if (hasNotifPerm) "已授权 · 通知栏将展示连接数并提供「返回终端 / 全部断开」快捷操作" else "未授权 · 开启后可稳定展示保活状态与快捷操作",
+                        leadingIcon = CcSshIcons.notifications,
+                        trailing = {
+                            DkStatusTag(
+                                text = if (hasNotifPerm) "已开启" else "去开启",
+                                color = if (hasNotifPerm) colors.positive else colors.error,
+                            )
+                        },
+                        onClick = onRequestNotificationPermission,
+                        showArrow = false,
+                    )
+                }
+                if (supportsPromoted) {
+                    DkGroupItem(index = pIdx++, count = permRows) {
+                        DkRow(
+                            title = "实况通知 / 流体云胶囊",
+                            summary = if (canPromoted) "已支持 · 后台 SSH 会话将在状态栏实时胶囊展示" else "点击前往系统开启「实况通知 / 流体云」提升权限",
+                            leadingIcon = CcSshIcons.bolt,
+                            trailing = {
+                                DkStatusTag(
+                                    text = if (canPromoted) "已启用" else "去配置",
+                                    color = if (canPromoted) colors.positive else colors.primary,
+                                )
+                            },
+                            onClick = { KeepAliveHelper.openPromotedOrNotificationSettings(context) },
+                            showArrow = false,
+                        )
+                    }
+                }
+                DkGroupItem(index = pIdx++, count = permRows) {
+                    DkRow(
+                        title = "忽略电池优化（防杀后台）",
+                        summary = if (ignoringBattery) "已加入电池白名单 · 退出到后台不断开 SSH" else "强烈建议开启，防止系统休眠冻结网络与 SSH 隧道",
+                        leadingIcon = CcSshIcons.battery,
+                        trailing = {
+                            DkStatusTag(
+                                text = if (ignoringBattery) "已豁免" else "去豁免",
+                                color = if (ignoringBattery) colors.positive else colors.error,
+                            )
+                        },
+                        onClick = { KeepAliveHelper.requestIgnoreBatteryOptimizations(context) },
+                        showArrow = false,
+                    )
+                }
+                DkGroupItem(index = pIdx, count = permRows) {
+                    DkArrowRow(
+                        title = "系统应用详情（自启动 / 后台行为）",
+                        summary = "ColorOS / HyperOS 建议在耗电管理中设为「允许完全后台行为」并锁定最近任务",
+                        leadingIcon = CcSshIcons.info,
+                        onClick = { KeepAliveHelper.openAppDetails(context) },
+                    )
                 }
             }
         }
@@ -1180,7 +1278,7 @@ fun SettingsTabScreen(
                 DkGroupItem(index = idx++, count = total) {
                     DkArrowRow(
                         title = "从加密备份恢复 (.ccssh)",
-                        summary = "按别名合并导入到当前账号",
+                        summary = "按别名合并导入到当前账号（导入后自动刷新主机列表）",
                         onClick = { backupPwd = ""; showImportDialog = true },
                     )
                 }
@@ -1198,15 +1296,34 @@ fun SettingsTabScreen(
         }
 
         DkSection(title = "扩展功能") {
-            DkCard {
-                DkArrowRow(title = "MCP 网关", summary = "按需配置 AI 访问、会话和审计", onClick = onOpenMcp)
-                if (settings.coreMode == CoreMode.Local && isAdmin) {
-                    DkSwitchRow(
-                        title = "允许局域网访问 MCP",
-                        summary = "切换后会重启本机服务并断开会话",
-                        checked = settings.lanMcpEnabled,
-                        onCheckedChange = { confirmLan = true },
+            val extRows = if (settings.coreMode == CoreMode.Local && isAdmin) 3 else 2
+            var eIdx = 0
+            Column {
+                DkGroupItem(index = eIdx++, count = extRows) {
+                    DkArrowRow(
+                        title = "命令片段库",
+                        summary = "管理常用 Linux / Docker 命令，支持一键静默执行或发到终端",
+                        leadingIcon = CcSshIcons.snippet,
+                        onClick = onOpenSnippets,
                     )
+                }
+                DkGroupItem(index = eIdx++, count = extRows) {
+                    DkArrowRow(
+                        title = "MCP 网关",
+                        summary = "按需配置 AI 访问、会话围观与审计日志",
+                        leadingIcon = CcSshIcons.mcp,
+                        onClick = onOpenMcp,
+                    )
+                }
+                if (settings.coreMode == CoreMode.Local && isAdmin) {
+                    DkGroupItem(index = eIdx, count = extRows) {
+                        DkSwitchRow(
+                            title = "允许局域网访问 MCP",
+                            summary = "切换后会重启本机服务并断开会话",
+                            checked = settings.lanMcpEnabled,
+                            onCheckedChange = { confirmLan = true },
+                        )
+                    }
                 }
             }
         }
